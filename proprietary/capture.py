@@ -1,39 +1,53 @@
 """One swipe on the VFS491 -> PGM (200x300, match quality).
 
-Drives HP's validity-sensor under gdb, which holds the sensor's secure session and
-reconstructs the swipe; harvest.py pulls the assembled image out of its memory.
+Drives HP's validity-sensor in-process via libvfs491_shim.so (LD_PRELOAD, no
+gdb required), falling back to gdb + harvest.py only if the C shim was not
+built.
+
 Usage (root): vfs491-capture OUT.pgm      env: VFS_TIMEOUT (s, default 75)
 Exit: 0 = image written, 10 = no usable swipe.
 
-Key behaviour: the sensor only starts listening 2-3 s after the tool launches
-(patch upload + SSL session + calibration), so swipe AFTER the delay, slowly.
 Adapted from saifulmd0/vfs495-linux and mbtech-nl/nixos-validity-VFS491 (MIT).
 """
 import os
-import struct
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.environ.get("VFS491_TOOL")        # gate-patched validity-sensor
-HARVEST = os.environ.get("VFS491_HARVEST")  # harvest.py
+SHIM = os.environ.get("VFS491_SHIM") or os.path.join(HERE, "libvfs491_shim.so")
+HARVEST = os.environ.get("VFS491_HARVEST") or os.path.join(HERE, "harvest.py")
+
+
+def _kill_stray():
+    if shutil.which("pkill"):
+        try:
+            subprocess.run(["pkill", "-9", "-f", "validity-sensor-unlocked"],
+                           stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: vfs491-capture OUT.pgm")
-    for var, val in (("VFS491_TOOL", TOOL), ("VFS491_HARVEST", HARVEST)):
-        if not val:
-            sys.exit(f"vfs491-capture: {var} is not set "
-                     f"(see /usr/libexec/vfs491/vfs491-capture)")
-    if not shutil.which("gdb"):
-        sys.exit("vfs491-capture: gdb not found. Install it:\n"
-                 "  Fedora/RHEL  sudo dnf install gdb\n"
-                 "  Debian       sudo apt install gdb\n"
-                 "  Arch         sudo pacman -S gdb\n"
-                 "  openSUSE     sudo zypper install gdb")
+    if not TOOL:
+        sys.exit("vfs491-capture: VFS491_TOOL is not set "
+                 "(see /usr/libexec/vfs491/vfs491-capture)")
+
+    use_shim = os.path.isfile(SHIM)
+    if not use_shim:
+        if not os.path.isfile(HARVEST):
+            sys.exit(f"vfs491-capture: neither {SHIM} nor {HARVEST} found")
+        if not shutil.which("gdb"):
+            sys.exit("vfs491-capture: libvfs491_shim.so not built and gdb not found.\n"
+                     "Re-run ./proprietary/setup.sh with a C compiler (cc/gcc/clang),\n"
+                     "or install gdb.")
+
     fd, asm = tempfile.mkstemp(suffix=".bin")
     os.close(fd)
     armed = os.environ.get("VFS_ARMED")
@@ -42,29 +56,35 @@ def main():
             os.unlink(armed)
         except OSError:
             pass
-    # -nx -batch: skip init files and be non-interactive. debuginfod would
-    # otherwise try to fetch debuginfo over the network before running.
-    cmd = ["gdb", "-q", "-nx", "-batch",
-           "-ex", "set debuginfod enabled off",
-           "-x", HARVEST, "--args", TOOL]
+
+    timeout_s = int(os.environ.get("VFS_TIMEOUT", "75"))
+    env = {**os.environ, "VFS_ASM_OUT": asm}
+
+    if use_shim:
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{SHIM}:{prev_preload}" if prev_preload else SHIM
+        cmd = [TOOL]
+    else:
+        cmd = ["gdb", "-q", "-nx", "-batch",
+               "-ex", "set debuginfod enabled off",
+               "-x", HARVEST, "--args", TOOL]
+
     t0 = time.monotonic()
     try:
-        subprocess.run(cmd, env={**os.environ, "VFS_ASM_OUT": asm},
-                       timeout=int(os.environ.get("VFS_TIMEOUT", "75")),
+        subprocess.run(cmd, env=env, timeout=timeout_s,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        # pkill is not present everywhere; a missing binary must not mask the
-        # real error (the timeout we are handling).
-        if shutil.which("pkill"):
-            try:
-                subprocess.run(["pkill", "-9", "-f", "validity-sensor-unlocked"],
-                               stderr=subprocess.DEVNULL)
-            except OSError:
-                pass
+        _kill_stray()
+
     try:
-        d = open(asm, "rb").read()
+        with open(asm, "rb") as fh:
+            d = fh.read()
     finally:
-        os.unlink(asm)
+        try:
+            os.unlink(asm)
+        except OSError:
+            pass
+
     if len(d) < 16:
         print(f"no finger captured (after {time.monotonic()-t0:.1f}s)", file=sys.stderr)
         return 10

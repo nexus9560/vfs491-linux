@@ -20,7 +20,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=proprietary/vfs491-lib.sh
 . "$REPO/proprietary/vfs491-lib.sh"
 
-STAGE="${STAGE:-/tmp/opencode/hp}"
+STAGE="${STAGE:-${TMPDIR:-/tmp}/vfs491-hp}"
 LIBEXEC="${LIBEXEC:-/usr/libexec/vfs491}"
 SP_URL="https://ftp.hp.com/pub/softpaq/sp84501-85000/sp84530.tar"
 SP_SHA256="dc9128f965532dd0140d9bcf662ef7a4180ba5fd182c5f8056119c0e967c0364"
@@ -55,14 +55,15 @@ rpm_unpacker() {
 
 mkdir -p "$STAGE"
 
-# If a gate-patched binary is already installed, reuse it instead of fetching
-# HP's SoftPaq again. This makes re-running setup.sh (e.g. to install a fix)
-# work offline, and $STAGE normally lives in /tmp, which a reboot wipes.
+# If a gate-patched binary is already installed, reuse it as the input to the
+# binary patcher instead of fetching HP's SoftPaq again. This makes re-running
+# setup.sh (e.g. to apply a new binary patch or unit fix) work offline after a
+# reboot has wiped $STAGE.
 INSTALLED_TOOL="$LIBEXEC/validity-sensor-unlocked"
 REUSE_INSTALLED=no
-if [[ ! -x "$STAGE/validity-sensor-unlocked" && -x "$INSTALLED_TOOL" ]]; then
+if [[ ! -f "$STAGE/sp84530.tar" && -x "$INSTALLED_TOOL" ]]; then
   REUSE_INSTALLED=yes
-  say "reusing the already-installed tool ($INSTALLED_TOOL); no download needed"
+  say "reusing the already-installed binary ($INSTALLED_TOOL); no download needed"
 fi
 
 # ---- 1. download ----------------------------------------------------------
@@ -75,10 +76,10 @@ if [[ "$REUSE_INSTALLED" == no ]]; then
   [[ "$got" == "$SP_SHA256" ]] || { echo "ERROR: sp84530 hash mismatch ($got)" >&2; exit 1; }
 fi
 
-# ---- 2. unpack + gate-patch ----------------------------------------------
-# Skipped when we are reusing the already-installed tool: in that case there is
-# no tarball to unpack (we never downloaded one).
-if [[ "$REUSE_INSTALLED" == no && ! -x "$STAGE/validity-sensor-unlocked" ]]; then
+# ---- 2. unpack + binary-patch ---------------------------------------------
+if [[ "$REUSE_INSTALLED" == yes ]]; then
+  vendorbin="$INSTALLED_TOOL"
+else
   say "unpacking RPM"
   rm -rf "$STAGE/root"
   mkdir -p "$STAGE/root"
@@ -108,30 +109,108 @@ if [[ "$REUSE_INSTALLED" == no && ! -x "$STAGE/validity-sensor-unlocked" ]]; the
 
   vendorbin="$STAGE/root/usr/sbin/validity-sensor"
   [ -f "$vendorbin" ] || vfs_die "expected $vendorbin after unpacking; HP may have repackaged"
+fi
 
-  say "gate-patching validity-sensor"
-  python3 - "$STAGE/root/usr/sbin/validity-sensor" "$STAGE/validity-sensor-unlocked" <<'PY'
+say "patching validity-sensor -> validity-sensor-unlocked"
+python3 - "$vendorbin" "$STAGE/validity-sensor-unlocked" <<'PY'
 import struct, sys
+
 d = bytearray(open(sys.argv[1], "rb").read())
-off = 0x44122d - 0x400000
-assert d[off:off+4] == bytes.fromhex("488b7b08"), "unexpected binary (not sp84530 4.5-136.0?)"
-d[off:off+5] = b"\xe9" + struct.pack("<i", 0x4412b4 - (0x44122d + 5))
+
+def patch(va, orig_hex, new_bytes, desc):
+    off = va - 0x400000
+    orig = bytes.fromhex(orig_hex)
+    cur = bytes(d[off : off + len(new_bytes)])
+    if cur == orig[:len(new_bytes)] or bytes(d[off : off + len(orig)]) == orig:
+        d[off : off + len(new_bytes)] = new_bytes
+        print(f"  patched: {desc} at VA 0x{va:x}")
+    elif cur == new_bytes:
+        print(f"  already patched: {desc} at VA 0x{va:x}")
+    else:
+        raise AssertionError(
+            f"unexpected bytes at VA 0x{va:x}: {cur.hex()} (not sp84530 4.5-136.0?)"
+        )
+
+# 1. Bypass the main() command gate so getprintwait -doinit is unlocked.
+patch(
+    0x44122D,
+    "488b7b08",
+    b"\xe9" + struct.pack("<i", 0x4412B4 - (0x44122D + 5)),
+    "main() command gate skipped",
+)
+
+# 2. Reserve the full 60,000 bytes (0xea60 = 300x200) for the ctx+0xa8 scan
+#    buffer in vcsInitIR instead of 0x4e20 (20,000 bytes = 100 rows), preventing
+#    rows 100..299 from overflowing into adjacent heap allocations.
+patch(
+    0x463DCE,
+    "817a101f4e00007707c74210204e0000",
+    bytes.fromhex("817a105fea00007707c7421060ea0000"),
+    "vcsInitIR scan buffer 20000 -> 60000 bytes",
+)
+
+# 3. Finish after the first reconstructed swipe in idsWITSensorGetFalconFingerprint
+#    instead of looping into a mid-swipe recalibration + second capture pass that
+#    overwrites the harvested image with a dirty partial buffer.
+patch(
+    0x456F28,
+    "498b7e18e8",
+    b"\xe9" + struct.pack("<i", 0x4575CA - (0x456F28 + 5)),
+    "single-pass capture exit (skip mid-swipe recalibration retry)",
+)
+
+# 4. Neutralise the unused DT_NEEDED entries for libcrypto.so.0.9.8 and
+#    libssl.so.0.9.8 (all crypto is linked statically; zero symbols are imported
+#    from them) by pointing their d_val string offsets to 0 (the leading NUL in
+#    .dynstr), so ld-linux never searches for OpenSSL 0.9.8 stub libraries.
+dyn_off = 0x26F698
+strtab_off = 0x41C7B8 - 0x400000
+for i in range(31):
+    entry_off = dyn_off + i * 16
+    tag, val = struct.unpack_from("<QQ", d, entry_off)
+    if tag == 1 and val != 0:
+        s = bytes(d[strtab_off + val : strtab_off + val + 64]).split(b"\0", 1)[0]
+        if s in (b"libcrypto.so.0.9.8", b"libssl.so.0.9.8"):
+            struct.pack_into("<QQ", d, entry_off, 1, 0)
+            print(f"  patched: cleared unused DT_NEEDED {s.decode()}")
+
 open(sys.argv[2], "wb").write(bytes(d))
-print("  patched: main() gate skipped at VA 0x44122d")
 PY
-  chmod +x "$STAGE/validity-sensor-unlocked"
+chmod +x "$STAGE/validity-sensor-unlocked"
+
+SHIM_BUILT=no
+CC_BIN=""
+for cand in "${CC:-}" cc gcc clang; do
+  [ -n "$cand" ] || continue
+  if command -v "$cand" >/dev/null 2>&1; then
+    CC_BIN="$cand"
+    break
+  fi
+done
+if [ -n "$CC_BIN" ]; then
+  say "building zero-gdb in-process shim ($CC_BIN -> libvfs491_shim.so)"
+  if "$CC_BIN" -O2 -Wall -Wextra -shared -fPIC \
+       -o "$STAGE/libvfs491_shim.so" "$REPO/proprietary/vfs491_shim.c" \
+       -ldl -lpthread; then
+    SHIM_BUILT=yes
+  else
+    vfs_warn "failed to compile libvfs491_shim.so; falling back to gdb + harvest.py"
+  fi
+else
+  vfs_warn "no C compiler (cc/gcc/clang) found; falling back to gdb + harvest.py"
 fi
 
 # ---- 3. install -----------------------------------------------------------
 say "installing to $LIBEXEC (needs root)"
 vfs_sudo install -d -m 0755 "$LIBEXEC"
-if [[ "$REUSE_INSTALLED" == yes ]]; then
-  echo "  (keeping the installed tool as-is)"
-else
-  vfs_sudo install -m 0755 "$STAGE/validity-sensor-unlocked" "$LIBEXEC/validity-sensor-unlocked"
+vfs_sudo install -m 0755 "$STAGE/validity-sensor-unlocked" "$LIBEXEC/validity-sensor-unlocked"
+if [ "$SHIM_BUILT" = yes ]; then
+  vfs_sudo install -m 0755 "$STAGE/libvfs491_shim.so" "$LIBEXEC/libvfs491_shim.so"
 fi
 vfs_sudo install -m 0644 "$REPO/proprietary/harvest.py" "$LIBEXEC/harvest.py"
 vfs_sudo install -m 0755 "$REPO/proprietary/capture.py" "$LIBEXEC/capture.py"
+vfs_sudo install -m 0644 "$REPO/proprietary/dump_capture_cmd.py" "$LIBEXEC/dump_capture_cmd.py"
+vfs_sudo install -m 0755 "$REPO/proprietary/dump-capture-cmd" "$LIBEXEC/dump-capture-cmd"
 vfs_sudo install -m 0755 "$REPO/proprietary/bridge.py"  "$LIBEXEC/bridge.py"
 vfs_sudo install -m 0755 "$REPO/proprietary/vfs491-recover" "$LIBEXEC/vfs491-recover"
 # The lib is sourced by the recovery script, so it has to be next to it.
@@ -148,8 +227,9 @@ command -v udevadm >/dev/null 2>&1 && {
 say "installing vfs491-capture wrapper"
 vfs_sudo install -m 0755 /dev/stdin "$LIBEXEC/vfs491-capture" <<SH
 #!/usr/bin/env bash
-# One swipe -> PGM, via HP's tool under gdb. Root.
+# One swipe -> PGM, via libvfs491_shim.so (or gdb fallback). Root.
 export VFS491_TOOL=${LIBEXEC}/validity-sensor-unlocked
+export VFS491_SHIM=${LIBEXEC}/libvfs491_shim.so
 export VFS491_HARVEST=${LIBEXEC}/harvest.py
 exec python3 ${LIBEXEC}/capture.py "\$@"
 SH
@@ -207,6 +287,7 @@ Type=simple
 Environment=FP_VIRTUAL_IMAGE=/run/fprint/virtimg_sock
 Environment=VFS491_CAPTURE=${LIBEXEC}/capture.py
 Environment=VFS491_TOOL=${LIBEXEC}/validity-sensor-unlocked
+Environment=VFS491_SHIM=${LIBEXEC}/libvfs491_shim.so
 Environment=VFS491_HARVEST=${LIBEXEC}/harvest.py
 Environment=VFS491_RECOVER=${LIBEXEC}/vfs491-recover
 # Put the sensor in a known-good state before we serve any request. After a

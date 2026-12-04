@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
-"""VFS491 bridge (event-driven): stays completely idle until fprintd's device
-reports finger-needed=true (a verify or enroll is waiting for a swipe), then runs
-ONE capture on the real sensor and delivers the image to libfprint's virtual_image
-socket. When fprintd stops needing a finger (timeout, cancel, done) a still-running
-capture is cancelled, so the sensor is never held longer than an authentication
-actually lasts.
+"""VFS491 bridge (event-driven): stays idle until fprintd's device reports
+finger-needed=true, then captures ONE swipe on the real sensor and delivers the
+image to libfprint's virtual_image socket.
+
+Preferred engine (libvfs491_shim.so present):
+  Starts ONE persistent validity-sensor-unlocked worker at boot via LD_PRELOAD,
+  so patch upload, SSLv3 handshake, and initial baseline calibration happen once
+  in the background rather than adding ~2.5 s to every prompt. When fprintd
+  stops needing a finger (e.g. password entered first, timeout, or cancel), the
+  worker calls vcsSensorAbortFingerprint() (VCSFW 0x04) cleanly instead of
+  SIGKILLing the USB client and halting the bulk endpoints.
+
+Fallback engine (if libvfs491_shim.so was not compiled):
+  Runs capture.py per swipe, as before.
 
 Environment:
   FP_VIRTUAL_IMAGE  socket libfprint listens on (default /run/fprint/virtimg_sock)
-  VFS491_CAPTURE    path to capture.py
-  VFS_TIMEOUT       optional gdb/harvest timeout in seconds (default 70)
+  VFS491_TOOL       path to validity-sensor-unlocked
+  VFS491_SHIM       path to libvfs491_shim.so (optional; auto-detected next to bridge)
+  VFS491_CAPTURE    path to capture.py (fallback)
+  VFS_TIMEOUT       per-swipe timeout in seconds (default 70)
+
 Adapted from saifulmd0/vfs495-linux and mbtech-nl/nixos-validity-VFS491 (MIT).
 """
 import os
@@ -48,13 +59,22 @@ import dbus
 import dbus.mainloop.glib
 from gi.repository import GLib
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 SOCK = os.environ.get("FP_VIRTUAL_IMAGE", "/run/fprint/virtimg_sock")
 SOCK_TIMEOUT = 30                           # seconds for a connect/send to the listener
 CAPTURE = os.environ.get("VFS491_CAPTURE")
-if not CAPTURE:
-    sys.stderr.write("vfs491-bridge: VFS491_CAPTURE is not set "
-                     "(path to capture.py); see the systemd unit\n")
+TOOL = os.environ.get("VFS491_TOOL") or os.path.join(HERE, "validity-sensor-unlocked")
+SHIM = os.environ.get("VFS491_SHIM") or os.path.join(HERE, "libvfs491_shim.so")
+OPEN_BIN = os.environ.get("VFS491_OPEN_BIN", "")
+SSL_APP = os.environ.get("VFS491_SSL_APP", "")
+BLOB_DIR = os.environ.get("FP_VFS491_DIR") or HERE
+USE_OPEN = bool(OPEN_BIN and os.path.isfile(OPEN_BIN) and
+                SSL_APP and os.path.isfile(SSL_APP))
+if not USE_OPEN and not CAPTURE and not (os.path.isfile(TOOL) and os.path.isfile(SHIM)):
+    sys.stderr.write("vfs491-bridge: configure VFS491_OPEN_BIN+VFS491_SSL_APP, "
+                     "(VFS491_TOOL+VFS491_SHIM), or VFS491_CAPTURE\n")
     sys.exit(1)
+
 MIN_ROWS = int(os.environ.get("VFS491_MIN_ROWS", "80"))
 # A real swipe assembles to 200x300. Anything shorter is a truncated swipe:
 # in practice such an image scores near zero against every enrolled print
@@ -78,6 +98,11 @@ def read_pgm(p):
         w, h = map(int, f.readline().split())
         f.readline()
         return w, h, f.read(w * h)
+
+
+def write_pgm(p, w, h, data):
+    with open(p, "wb") as f:
+        f.write(f"P5\n{w} {h}\n255\n".encode() + data)
 
 
 _conn = None                                # persistent link to fprintd's virtual_image listener
@@ -145,9 +170,6 @@ def deliver(w, h, data):
     which libfprint reports as
 
         Error receiving header for image data: Got empty data
-
-    Harmless, but it is logged as a warning on every single swipe, it looks
-    alarming, and it drowns out errors that actually matter.
     """
     payload = struct.pack("<ii", w, h) + data
     with _conn_lock:
@@ -166,15 +188,10 @@ def deliver(w, h, data):
 
 
 def recover_sensor():
-    """Re-enumerate the sensor (USB 138a:003d) to clear a wedged/suspended state.
-
-    Returns True if the sensor came back. We look the device up by USB ID, not
-    by bus port, so this works on any machine and after any replug.
-    """
+    """Re-enumerate the sensor (USB 138a:003d) to clear a wedged/suspended state."""
     script = os.environ.get("VFS491_RECOVER")
     if not script:
-        here = os.path.dirname(os.path.abspath(__file__))
-        script = os.path.join(here, "vfs491-recover")
+        script = os.path.join(HERE, "vfs491-recover")
     if not os.path.exists(script):
         log(f"recovery script not found at {script}; cannot re-enumerate")
         return False
@@ -189,15 +206,227 @@ def recover_sensor():
     return r.returncode == 0
 
 
-def run_capture(out):
-    """One capture attempt. Returns True if an image was written to `out`."""
+class PersistentWorker:
+    """Long-lived validity-sensor-unlocked child driven in-process by libvfs491_shim.so.
+
+    Keeps the sensor initialized and the SSLv3 session warm across captures, and
+    aborts cancelled captures cleanly via VCSFW 0x04 instead of SIGKILL.
+    """
+
+    def __init__(self, tool_path, shim_path, run_dir=RUN):
+        self.tool_path = tool_path
+        self.shim_path = shim_path
+        self.run_dir = run_dir
+        self._proc = None
+        self._sock = None
+        self._rx_buf = bytearray()
+        self._send_lock = threading.Lock()
+        self._op_lock = threading.Lock()
+
+    def available(self):
+        return (bool(self.tool_path) and os.path.isfile(self.tool_path) and
+                bool(self.shim_path) and os.path.isfile(self.shim_path))
+
+    def alive(self):
+        return self._proc is not None and self._proc.poll() is None and self._sock is not None
+
+    def _recv_exact(self, n, timeout_s):
+        self._sock.settimeout(timeout_s)
+        while len(self._rx_buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._rx_buf)))
+            if not chunk:
+                raise EOFError("worker control socket closed")
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
+
+    def _recv_line(self, timeout_s):
+        self._sock.settimeout(timeout_s)
+        while True:
+            nl = self._rx_buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self._rx_buf[:nl]).decode("ascii", "replace")
+                del self._rx_buf[:nl + 1]
+                return line
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise EOFError("worker control socket closed")
+            self._rx_buf.extend(chunk)
+
+    def _send_cmd(self, text):
+        with self._send_lock:
+            if self._sock is not None:
+                self._sock.sendall(text.encode("ascii"))
+
+    def start(self, init_timeout_s=25):
+        with self._op_lock:
+            if self.alive():
+                return True
+            self._stop_unlocked()
+            if not self.available():
+                return False
+
+            os.makedirs(self.run_dir, mode=0o700, exist_ok=True)
+            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            log_path = os.path.join(self.run_dir, "worker.log")
+            try:
+                lf = open(log_path, "ab")
+            except OSError:
+                lf = subprocess.DEVNULL
+
+            env = dict(os.environ)
+            prev_preload = env.get("LD_PRELOAD", "")
+            env["LD_PRELOAD"] = f"{self.shim_path}:{prev_preload}" if prev_preload else self.shim_path
+            env["VFS491_CTRL_FD"] = str(child_sock.fileno())
+
+            try:
+                proc = subprocess.Popen(
+                    [self.tool_path],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    pass_fds=(child_sock.fileno(),),
+                    start_new_session=True,
+                )
+            except OSError as e:
+                log(f"failed to start persistent worker: {e}")
+                parent_sock.close()
+                child_sock.close()
+                if lf != subprocess.DEVNULL:
+                    lf.close()
+                return False
+
+            child_sock.close()
+            if lf != subprocess.DEVNULL:
+                lf.close()
+
+            self._proc = proc
+            self._sock = parent_sock
+            self._rx_buf.clear()
+
+            try:
+                line = self._recv_line(init_timeout_s)
+                if line.startswith("READY 1"):
+                    log("persistent worker ready (sensor initialized, SSLv3 session warm)")
+                elif line.startswith("READY 0"):
+                    log("persistent worker started (sensor will initialize on demand)")
+                else:
+                    log(f"unexpected worker greeting: {line!r}")
+                    self._stop_unlocked()
+                    return False
+                return True
+            except (OSError, EOFError) as e:
+                log(f"worker failed during startup: {e}")
+                self._stop_unlocked()
+                return False
+
+    def _stop_unlocked(self):
+        sock, proc = self._sock, self._proc
+        self._sock = None
+        self._proc = None
+        self._rx_buf.clear()
+        if sock is not None:
+            try:
+                with self._send_lock:
+                    sock.sendall(b"QUIT\n")
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            pass
+
+    def stop(self):
+        with self._op_lock:
+            self._stop_unlocked()
+
+    def abort(self, req_id):
+        """Abort an in-flight capture cleanly via VCSFW 0x04 (safe from any thread)."""
+        try:
+            self._send_cmd(f"ABORT {int(req_id)}\n")
+        except OSError:
+            pass
+
+    def capture(self, req_id, timeout_s=70, on_armed=None):
+        """Run one capture on the warm worker.
+
+        Returns (status, img_tuple_or_None) where status is one of:
+          "IMAGE"    -> (w, h, bytes)
+          "ABORTED"  -> cancelled cleanly via ABORT
+          "NONE"     -> armed OK, timed out or unusable swipe (sensor still healthy)
+          "FAULT"    -> sensor handle dead / worker crashed (caller may re-enumerate)
+        """
+        if not self.start():
+            return ("FAULT", None)
+
+        timeout_ms = max(1000, int(timeout_s * 1000))
+        with self._op_lock:
+            if not self.alive():
+                return ("FAULT", None)
+            try:
+                self._send_cmd(f"CAPTURE {int(req_id)} {timeout_ms}\n")
+                deadline = time.monotonic() + timeout_s + 15
+                while True:
+                    rem = max(1.0, deadline - time.monotonic())
+                    line = self._recv_line(rem)
+                    parts = line.split()
+                    if not parts:
+                        continue
+                    kind = parts[0]
+                    msg_id = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else -1
+
+                    if kind == "ARMED":
+                        if msg_id == req_id and on_armed is not None:
+                            on_armed()
+                        continue
+
+                    if kind == "IMAGE" and len(parts) >= 4:
+                        w, h = int(parts[2]), int(parts[3])
+                        px = self._recv_exact(w * h, 10.0)
+                        if msg_id != req_id:
+                            continue            # stale reply from an earlier gen; keep reading
+                        return ("IMAGE", (w, h, px))
+
+                    if kind in ("ABORTED", "NONE", "FAULT"):
+                        if msg_id != req_id:
+                            continue
+                        return (kind, None)
+            except (OSError, EOFError, ValueError) as e:
+                log(f"worker communication error: {e}")
+                self._stop_unlocked()
+                return ("FAULT", None)
+
+
+_worker = PersistentWorker(TOOL, SHIM, RUN)
+
+
+# --- Legacy subprocess fallback (only used if libvfs491_shim.so is absent) ---
+def run_capture_subprocess(out):
+    """One capture attempt via capture.py subprocess. Returns True if written."""
     armed = RUN + "/armed"
     try:
         os.unlink(armed)
     except OSError:
         pass
-    # Keep the capture's own output out of the journal on success (gdb is noisy)
-    # but retain it in a file so a failure is diagnosable rather than silent.
     cap_log = RUN + "/capture.log"
     try:
         lf = open(cap_log, "wb")
@@ -211,13 +440,14 @@ def run_capture(out):
         lf.close()
     with lock:
         state["proc"] = p
-    # Watch for the armed marker and tell the user exactly when to swipe.
+
     def watch():
         while p.poll() is None:
             if os.path.exists(armed):
                 log("sensor armed -> SWIPE NOW (slowly, full length)")
                 return
             time.sleep(0.05)
+
     threading.Thread(target=watch, daemon=True).start()
     rc = p.wait()
     with lock:
@@ -225,7 +455,49 @@ def run_capture(out):
     return rc == 0
 
 
-def kill_capture():
+def run_open_capture(out, timeout_s):
+    """100% open host capture + 2-band C reconstruction via vfs491_ssl."""
+    cmd = [
+        OPEN_BIN,
+        os.path.join(BLOB_DIR, "patch1.bin"),
+        os.path.join(BLOB_DIR, "patch2.bin"),
+        "--pubkey", os.path.join(BLOB_DIR, "cert_key.bin"),
+        "--cke-key", os.path.join(BLOB_DIR, "cke_key.bin"),
+        "--cv-key", os.path.join(BLOB_DIR, "slot0d_plain.bin"),
+        "--ssl-app", SSL_APP,
+        "--swipe-wait", "0",
+        "--stream-seconds", "0",
+        "--pgm-out", out,
+    ]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, start_new_session=True)
+    with lock:
+        state["proc"] = p
+    cap_log = RUN + "/open-capture.log"
+    try:
+        with open(cap_log, "w", encoding="utf-8") as lf:
+            for ln in p.stdout:
+                lf.write(ln)
+                if "GO - swipe now" in ln or "polling GetFingerState" in ln:
+                    log("sensor armed (open driver) -> SWIPE NOW (slowly, full length)")
+        rc = p.wait(timeout=max(5, timeout_s))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        rc = -1
+    finally:
+        with lock:
+            state["proc"] = None
+    return rc == 0 and os.path.isfile(out)
+
+
+def cancel_active_capture(gen):
+    """Cancel capture `gen`: clean 0x04 abort on warm worker, SIGTERM on subprocess."""
+    if not USE_OPEN and _worker.available():
+        _worker.abort(gen)
+        return
     with lock:
         p = state["proc"]
     if p and p.poll() is None:
@@ -233,9 +505,7 @@ def kill_capture():
             os.killpg(p.pid, signal.SIGTERM)
         except OSError:
             pass
-        # Belt-and-braces: sweep any stray tool. pkill is not universal, so a
-        # missing binary must not raise here.
-        if shutil.which("pkill"):
+        if not USE_OPEN and shutil.which("pkill"):
             try:
                 subprocess.run(["pkill", "-9", "-f", "validity-sensor-unlocked"],
                                stderr=subprocess.DEVNULL)
@@ -243,58 +513,89 @@ def kill_capture():
                 pass
 
 
+def _capture_once(gen, timeout_s):
+    """Attempt a single capture using open C engine, warm shim worker, or fallback.
+
+    Returns (status, img) with status in {"IMAGE", "ABORTED", "NONE", "FAULT"}.
+    """
+    if USE_OPEN:
+        out = RUN + "/cap.pgm"
+        try:
+            ok = run_open_capture(out, timeout_s)
+            if state["gen"] != gen or not state["wanted"]:
+                return ("ABORTED", None)
+            if not ok:
+                return ("FAULT", None)
+            return ("IMAGE", read_pgm(out))
+        except Exception as e:      # noqa: BLE001
+            log(f"could not read open-driver image: {e}")
+            return ("NONE", None)
+        finally:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+
+    if _worker.available():
+        return _worker.capture(
+            gen,
+            timeout_s=timeout_s,
+            on_armed=lambda: log("sensor armed -> SWIPE NOW (slowly, full length)"),
+        )
+
+    out = RUN + "/cap.pgm"
+    try:
+        ok = run_capture_subprocess(out)
+        if state["gen"] != gen or not state["wanted"]:
+            return ("ABORTED", None)
+        if not ok:
+            return ("FAULT", None)
+        return ("IMAGE", read_pgm(out))
+    except Exception as e:          # noqa: BLE001
+        log(f"could not read captured image: {e}")
+        return ("NONE", None)
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
 def capture_and_deliver(gen):
     os.makedirs(RUN, mode=0o700, exist_ok=True)
-    out, last = RUN + "/cap.pgm", RUN + "/last.pgm"
+    last = RUN + "/last.pgm"
+    timeout_s = int(os.environ.get("VFS_TIMEOUT", "70"))
     t0 = time.monotonic()
     try:
-        # A single attempt by default. A *blind* retry doubles the wait and
-        # hammers the sensor's USB open/close path -- the known cause of its
-        # "Open Sensor failed" wedge. But a retry that follows a USB
-        # re-enumeration is different: it resets the device state instead of
-        # grinding it, so we are allowed exactly one of those.
-        ok = run_capture(out)
-        if state["gen"] != gen or not state["wanted"]:
+        status, img = _capture_once(gen, timeout_s)
+        if status == "ABORTED" or state["gen"] != gen or not state["wanted"]:
             log("capture cancelled (fprintd no longer waiting)")
             return
 
-        if not ok:
-            log("capture failed; re-enumerating the sensor and trying once more")
+        if status == "FAULT":
+            log("sensor fault; re-enumerating the sensor and trying once more")
+            _worker.stop()
             if not recover_sensor():
                 log("recovery failed; swipe again when prompted")
                 return
-            ok = run_capture(out)
-            if state["gen"] != gen or not state["wanted"]:
+            status, img = _capture_once(gen, timeout_s)
+            if status == "ABORTED" or state["gen"] != gen or not state["wanted"]:
                 log("capture cancelled (fprintd no longer waiting)")
                 return
-            if not ok:
-                log("no usable finger scan (swipe again when prompted)")
-                return
 
-        try:
-            img = read_pgm(out)
-            os.replace(out, last)
-        except Exception as e:          # noqa: BLE001 - a malformed image must not kill the service
-            log(f"could not read captured image: {e}")
+        if status != "IMAGE" or img is None:
+            log("no usable finger scan (swipe again when prompted)")
             return
+
         if img[1] < MIN_ROWS:
-            # A truncated image means the sensor was suspended or wedged
-            # mid-capture. Re-enumerate and try once; if the swipe itself was
-            # just short, the retry will produce a short image again and we
-            # report that honestly.
             log(f"sensor returned a tiny scan ({img[0]}x{img[1]}): re-enumerating and retrying once")
+            _worker.stop()
             if recover_sensor():
-                ok = run_capture(out)
-                if ok and state["gen"] == gen and state["wanted"]:
-                    try:
-                        img = read_pgm(out)
-                        os.replace(out, last)
-                    except Exception as e:      # noqa: BLE001 - never crash the service
-                        log(f"could not read retry image: {e}")
-                        img = None
-                else:
-                    img = None
-                if img is None or img[1] < MIN_ROWS:
+                status, img = _capture_once(gen, timeout_s)
+                if status == "ABORTED" or state["gen"] != gen or not state["wanted"]:
+                    log("capture cancelled (fprintd no longer waiting)")
+                    return
+                if status != "IMAGE" or img is None or img[1] < MIN_ROWS:
                     log("still no usable scan: swipe slowly, full length, and try again")
                     return
             else:
@@ -302,15 +603,16 @@ def capture_and_deliver(gen):
                 return
 
         try:
+            write_pgm(last, *img)
+        except OSError:
+            pass
+
+        try:
             deliver(*img)
             log(f"delivered scan {img[0]}x{img[1]} after {time.monotonic()-t0:.1f}s")
         except OSError as e:
             log(f"deliver failed: {e}")
     finally:
-        try:
-            os.unlink(out)
-        except OSError:
-            pass
         state["capturing"] = False
 
 
@@ -320,7 +622,7 @@ def on_needed(reason):
         return
     state["capturing"] = True
     state["gen"] += 1
-    log(f"finger needed ({reason}) -> capturing; swipe now")
+    log(f"finger needed ({reason}) -> capturing")
     threading.Thread(target=capture_and_deliver, args=(state["gen"],), daemon=True).start()
 
 
@@ -329,8 +631,9 @@ def on_not_needed():
         return
     state["wanted"] = False
     if state["capturing"]:
+        cur_gen = state["gen"]
         state["gen"] += 1
-        kill_capture()
+        cancel_active_capture(cur_gen)
 
 
 def on_props_changed(iface, changed, invalidated, path=None):
@@ -347,11 +650,7 @@ def on_verify_selected(*args, path=None):
 
 
 def on_name_owner_changed(name, old_owner, new_owner, path=None):
-    """fprintd (re)started: the listener socket is gone, so is our connection.
-
-    Without this we would keep a socket to a listener that no longer exists
-    and the next image would be written into a connection nobody reads.
-    """
+    """fprintd (re)started: the listener socket is gone, so is our connection."""
     if name != BUS_NAME:
         return
     if old_owner and not new_owner:
@@ -368,9 +667,13 @@ def main():
                             dbus_interface=PROPS, bus_name=BUS_NAME, path_keyword="path")
     bus.add_signal_receiver(on_verify_selected, signal_name="VerifyFingerSelected",
                             dbus_interface=DEV_IFACE, bus_name=BUS_NAME, path_keyword="path")
-    # fprintd restarting invalidates the listener socket we are connected to.
     bus.add_signal_receiver(on_name_owner_changed, signal_name="NameOwnerChanged",
                             dbus_interface="org.freedesktop.DBus", path_keyword="path")
+
+    # Pre-warm the persistent worker in a background thread so boot ordering
+    # is never blocked while the sensor initializes its SSLv3 session.
+    if _worker.available():
+        threading.Thread(target=_worker.start, daemon=True).start()
 
     def check_initial():                                # a scan already pending at startup?
         try:
@@ -384,9 +687,21 @@ def main():
             pass
         return False
 
+    loop = GLib.MainLoop()
+
+    def _shutdown(*_args):
+        _worker.stop()
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
     GLib.timeout_add(1500, check_initial)
     log("idle; waiting for fprintd to need a finger")
-    GLib.MainLoop().run()
+    try:
+        loop.run()
+    finally:
+        _worker.stop()
 
 
 if __name__ == "__main__":

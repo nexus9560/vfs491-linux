@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Dump the live VFS491 capture command and EP 0x82 stream from one vendor swipe.
+#
+# Usage (root):  sudo proprietary/dump-capture-cmd [OUTDIR]
+#
+# Writes into OUTDIR (default /tmp/vfs491-capture):
+#   capture_cmd.bin   the 0x02 GetFingerprint command as sent (includes this
+#                     capture's random AES key/IV in the security-params blob)
+#   ep82.ct           ciphertext read from EP 0x82 for the swipe
+#   ep82.pt           the same data after HP's in-place AES-CBC decrypt
+#
+# This is a research/diagnostic tool: it runs HP's binary under gdb. Stop the
+# bridge first so the sensor is free:
+#   sudo systemctl stop vfs491-bridge.service
+# The tool prints the swipe prompt ~2 s in; swipe slowly and evenly.
+set -euo pipefail
+
+OUTDIR="${1:-${TMPDIR:-/tmp}/vfs491-capture}"
+TOOL="${VFS491_TOOL:-/usr/libexec/vfs491/validity-sensor-unlocked}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+command -v gdb >/dev/null 2>&1 || {
+  echo "dump-capture-cmd: gdb not found. Install it (dnf/apt/pacman/zypper install gdb)." >&2
+  exit 1
+}
+[[ -x "$TOOL" ]] || {
+  echo "dump-capture-cmd: vendor tool not found at $TOOL" >&2
+  echo "  run proprietary/setup.sh first, or set VFS491_TOOL" >&2
+  exit 1
+}
+
+mkdir -p "$OUTDIR"
+
+# Start from a known-good sensor. A previous vendor/gdb run (or an
+# autosuspended device) can leave the bulk endpoints halted, which makes the
+# first command come back empty and everything after it LIBUSB_ERROR_PIPE.
+RECOVER="${VFS491_RECOVER:-/usr/libexec/vfs491/vfs491-recover}"
+if [[ -x "$RECOVER" ]]; then
+  "$RECOVER" --reset --if-present >/dev/null 2>&1 || true
+fi
+
+export VFS_CMD_OUT="$OUTDIR/capture_cmd.bin"
+export VFS_EP82_OUT="$OUTDIR/ep82.ct"
+export VFS_PT82_OUT="$OUTDIR/ep82.pt"
+export VFS_SSL_OUT="$OUTDIR/ssl_app.bin"
+export VFS_LOG_OUT="$OUTDIR/timeline.log"
+
+# -nx -batch: no init files, non-interactive. debuginfod off so gdb does not
+# try to fetch debuginfo over the network before running.
+exec gdb -q -nx -batch \
+  -ex 'set debuginfod enabled off' \
+  -x "$HERE/dump_capture_cmd.py" \
+  --args "$TOOL"

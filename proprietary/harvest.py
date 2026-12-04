@@ -71,21 +71,25 @@ if LED_LOG:
     mark("bps set")
 
 
-# SensorGetPrintWait (0x43eb20) is entered exactly when the sensor has finished
-# init and is now listening for a finger. That is the "swipe now" moment.
+# scsSensorSendGetFingerState_V4 (0x5088f0) is entered ~36 ms AFTER all
+# calibration sweeps and empty-sensor baseline reads have finished and the
+# final `02 10 01 00` live swipe command is armed on the sensor.
 class AtArmed(gdb.Breakpoint):
     def stop(self):
-        if LED_LOG:
+        if LED_LOG and not _armed[0]:
             mark("ARMED (sensor listening)")
         _touch_armed()
         return False
 
 
-AtArmed("*0x43eb20", internal=True)
+AtArmed("*0x5088f0", internal=True)
 
 
 class AtQuality(gdb.Breakpoint):
     def stop(self):
+        if hits["n"] > 0:
+            # Never overwrite the first captured swipe if a retry pass runs.
+            return False
         inf = gdb.selected_inferior()
         ctx = int(gdb.selected_frame().read_register("rdi")) & 0xffffffffffffffff
         try:
