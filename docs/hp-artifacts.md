@@ -2,7 +2,7 @@
 
 We use HP's own binaries as **measurement instruments** to learn the wire
 protocol. Nothing in this file (and nothing the tools emit) is redistributed or
-linked into the driver. All artifacts live outside the repo (`/tmp/opencode/...`,
+linked into the driver. All artifacts live outside the repo (`/tmp/vfs491/...`,
 plus an optional local Windows-driver tree); the repo only contains our own
 tools and notes.
 
@@ -10,7 +10,7 @@ tools and notes.
 
 | Artifact | Where | Notes |
 | --- | --- | --- |
-| HP SoftPaq **sp84530** (Validity Sensor Setup 4.5-136.0, SLED 11) | fetched to `/tmp/opencode/hp` | `ftp.hp.com/pub/softpaq/sp84501-85000/sp84530.tar` |
+| HP SoftPaq **sp84530** (Validity Sensor Setup 4.5-136.0, SLED 11) | fetched to `/tmp/vfs491/hp` | `ftp.hp.com/pub/softpaq/sp84501-85000/sp84530.tar` |
 | `usr/sbin/validity-sensor` | inside sp84530 | **ELF x86-64, `with debug_info, not stripped`** |
 | `usr/sbin/HPUsbVFS491.img` (315392 B) | inside sp84530 | our sensor's firmware image |
 | `usr/sbin/HPUsbVFS495.img` | inside sp84530 | VFS495 equivalent |
@@ -105,7 +105,7 @@ We ran HP's (gate-patched) tool against the VFS491 with the `usblog.so`
 LD_PRELOAD logger (`capture/hp_init_capture.sh`). `getver` alone is minimal, but
 **`getstartinfo -doinit`** and **`getprintwait -doinit`** run the real
 `scsFalconDeviceInit` and the whole secure path. The full trace
-(`capture/parse_hp_usblog.py /tmp/opencode/vfslog_init.txt`) is:
+(`capture/parse_hp_usblog.py /tmp/vfs491/vfslog_init.txt`) is:
 
 ```
 OUT 01                 GET_VERSION                -> IN 38 B
@@ -159,7 +159,7 @@ Never send the permanent commands listed in `docs/protocol.md`.
 
 ```bash
 # 1. fetch and unpack HP's tool (never committed)
-mkdir -p /tmp/opencode/hp && cd /tmp/opencode/hp
+mkdir -p /tmp/vfs491/hp && cd /tmp/vfs491/hp
 curl -L -O https://ftp.hp.com/pub/softpaq/sp84501-85000/sp84530.tar
 tar xf sp84530.tar
 mkdir -p root && cd root
@@ -167,12 +167,12 @@ rpm2cpio ../SP84530/Validity-Sensor-Setup-4.5-136.0.x86_64.rpm | cpio -idm
 
 # 2. extract the patch blobs (our tool; reads the vendor binary)
 #    run from the repo root
-python3 tools/hp_extract.py /tmp/opencode/hp/root/usr/sbin/validity-sensor \
-        -o /tmp/opencode/hp-patches
+python3 tools/hp_extract.py /tmp/vfs491/hp/root/usr/sbin/validity-sensor \
+        -o /tmp/vfs491/hp-patches
 
 # 3. capture the real init sequence off the sensor (research-only; see the
 #    script header).  Needs device access, and the tool resets the sensor.
-sudo capture/hp_init_capture.sh /tmp/opencode/hp/root getstartinfo -doinit
+sudo capture/hp_init_capture.sh /tmp/vfs491/hp/root getstartinfo -doinit
 ```
 
 ## 7. What this unlocked

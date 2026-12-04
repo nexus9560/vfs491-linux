@@ -12,7 +12,7 @@ This script reads that binary and writes the blobs out, plus a manifest
 the binary you have locally, and nothing it writes belongs in git.
 
 Usage:
-    tools/hp_extract.py usr/sbin/validity-sensor -o /tmp/opencode/hp-patches
+    tools/hp_extract.py usr/sbin/validity-sensor -o /tmp/vfs491-hp-patches
 
 Why this is safe: it only *reads* a file.  It never talks to the sensor, and
 nothing it does can write sensor flash or OTP.
@@ -167,7 +167,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("binary", help="path to HP's usr/sbin/validity-sensor")
-    ap.add_argument("-o", "--outdir", default="/tmp/opencode/hp-patches")
+    ap.add_argument("-o", "--outdir", default="/tmp/vfs491-hp-patches")
     args = ap.parse_args()
 
     data = open(args.binary, "rb").read()

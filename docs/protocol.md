@@ -24,7 +24,7 @@ From the USB descriptor (`/sys/bus/usb/devices/2-1.1/descriptors`):
 | bcdDevice | `0x0104` |
 | bDeviceClass / SubClass / Protocol | `0xff` / `0x11` / `0xff` (vendor specific) |
 | bMaxPacketSize0 | 8 |
-| iSerial (index 1) | `002052041491` |
+| iSerial (index 1) | `<12-digit hex serial>` (e.g. `001122334455`) |
 | iManufacturer / iProduct | 0 / 0 (no strings) |
 | Configurations | 1 (value 1, bmAttributes `0xa0`, 100 mA) |
 | Interfaces | 1 (number 0, class `0xff`, subclass `0x00`, protocol `0x00`, 4 endpoints) |
@@ -67,7 +67,7 @@ Host sends one byte `01`. Reply is up to 38 bytes on EP `0x81`. Layout
 | 15 | 1 | formal release |
 | 16 | 1 | platform id |
 | 17 | 1 | patch flag |
-| 18 | 6 | device serial, raw bytes -- equals the iSerial string (`002052041491` -> `00 20 52 04 14 91`) |
+| 18 | 6 | device serial, raw bytes -- equals the iSerial string (e.g. `001122334455` -> `00 11 22 33 44 55`) |
 | 24 | 2 | security bytes (VFS491 `01 30`, VFS495 `01 7d`) |
 | 26 | 4 | patch signature, u32 LE |
 | 30 | 1 | interface id |
@@ -78,14 +78,14 @@ Implement in `tools/vfs491_probe.c` (`make run`). Measured on this machine,
 
 ```
 0000  00 00 1a ef 52 4d 68 00  00 00 04 3c 01 03 00 01  |....RMh....<....|
-0010  0b 00 00 20 52 04 14 91  01 30 00 00 00 00 01 81  |... R....0......|
+0010  0b 00 00 11 22 33 44 55  01 30 00 00 00 00 01 81  |...."3DU.0......|
 0020  05 fa 00 00 00 12                                 |......|
 ```
 
 * version 4.60, build 104, build time `0x4d52ef1a`
 * target 1 (ROM), product 3 (Falconusb)
 * siliconrev 0, formalrel 1, platform `0x0b`
-* bytes 18-23 = `00 20 52 04 14 91` = the serial (`iSerial` is `002052041491`)
+* bytes 18-23 = 6-byte per-device serial (redacted above as `00 11 22 33 44 55`, matching `iSerial`)
 * security bytes `01 30`, matching the documented VFS491 value
 * patch signature `0x00000000` and patch flag 0 -> no patch loaded at power-on
 * **measured (ground-truth capture):** the patch flag at offset 17 and the patch
@@ -162,24 +162,38 @@ from HP's proprietary tool. See `docs/ssl-notes.md`.
 
 ## Scan-line frame format (plaintext)
 
-Seen in calibration data and in plaintext image dumps. 272 bytes per frame:
+Seen in calibration data and in decrypted swipe data.  A normal scan line is
+**272 bytes**; the very first line of a swipe is 288 bytes (16 bytes longer).
 
 | Bytes | Content |
 | --- | --- |
-| 0-1 | `01 fe` marker |
+| 0-1 | `01 fe` marker (`01 01` for the first line of a swipe) |
 | 2-3 | line number, u16 LE |
-| 4-7 | `06 06 18 00` (first line: `06 06 08 00`) |
+| 4-7 | `0a 0a 08 00` (`0a 0a 18 00` on some lines; `04 0f 08 00` on the first line) |
 | 8-271 | 264 pixels, 1 byte each |
 
-`capture/usbmon_parse.py --scanlines out.pgm` reassembles these from EP `0x82`
-data. A real finger swipe arrives **encrypted**, so it will not parse into an
-image until the session layer is understood.
+A real finger swipe arrives **AES-CBC encrypted**, segment by segment.  Each
+capture request that carries a security-params blob restarts CBC with its own
+IV, so you must split the stream at the request boundaries before decrypting
+(see `docs/ssl-notes.md`).  The decrypted stream is:
+
+```
+<288-byte first line> <272-byte line> <272-byte line> ...
+```
+
+`capture/usbmon_parse.py --scanlines out.pgm` reassembles lines from EP `0x82`
+data.
 
 ## Session / encryption layer
 
 The sensor runs an **SSLv3** session wrapped in command `0x11`. Cipher suites
-`0x42`-`0x44` are AES-128/192/256-CBC-SHA1. Swipe data (~1.08 MB on EP `0x82`)
-is encrypted under the session keys; calibration data beforehand is plaintext.
+`0x42`-`0x44` are AES-128/192/256-CBC-SHA1. Two independent AES layers exist:
+
+* the SSL record layer on EP `0x01`/`0x81`, keyed by the handshake; and
+* the swipe-image layer on EP `0x82`, keyed by the random key/IV carried in the
+  `0x02` capture command's security-params blob. Calibration data beforehand is
+  plaintext.
+
 The full reversed spec (records, KDF, RSA, Finished, and the quirks) is distilled
 in [`docs/ssl-notes.md`](ssl-notes.md).
 

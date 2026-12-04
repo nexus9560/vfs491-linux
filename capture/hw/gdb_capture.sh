@@ -2,12 +2,12 @@
 # Vendor gdb capture runner
 # - Runs gate-patched validity-sensor under gdb with breakpoints at scsSend (0x4f7bd0) and scsSSLAppDataWrite (0x514d10)
 # - Dumps 8192 bytes from the command buffer at each hit (vendor's style widened capture)
-# - Self-logs to <script>_log.txt in LOG_DIR (default: /tmp/opencode)
+# - Self-logs to <script>_log.txt in LOG_DIR (default: /tmp/vfs491)
 set -euo pipefail
 
 SCRIPT="$(basename "$0")"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR="${LOG_DIR:-/tmp/opencode}"
+LOG_DIR="${LOG_DIR:-/tmp/vfs491}"
 LOG="${LOG_DIR}/${SCRIPT%.sh}_log.txt"
 mkdir -p "${LOG_DIR}"
 
@@ -16,11 +16,11 @@ if [[ -f "${LOG}" && $(stat -c%s "${LOG}" 2>/dev/null || echo 0) -gt 2000000 ]];
 fi
 
 # Paths (vendor artifacts live in tmpfs)
-HP_ROOT="${HP_ROOT:-/tmp/opencode/hp/root}"
-VNDIR="${VNDIR:-/tmp/opencode/vendor}"
-TOOL="${TOOL:-/tmp/opencode/validity-sensor-unlocked}"
-USBLOG="${USBLOG:-/tmp/opencode/usblog.so}"
-OUTDUMP="${OUTDUMP:-/tmp/opencode/gdb_capture.log}"
+HP_ROOT="${HP_ROOT:-/tmp/vfs491/hp/root}"
+VNDIR="${VNDIR:-/tmp/vfs491/vendor}"
+TOOL="${TOOL:-/tmp/vfs491/validity-sensor-unlocked}"
+USBLOG="${USBLOG:-/tmp/vfs491/usblog.so}"
+OUTDUMP="${OUTDUMP:-/tmp/vfs491/gdb_capture.log}"
 
 # Capture command to run (default getprintwait -doinit)
 CMD="${CMD:-getprintwait -doinit}"
@@ -69,7 +69,7 @@ if [[ ! -f "${USBLOG}" ]]; then
 fi
 
 # 3) gdb script: break at scsSend(0x4f7bd0) and scsSSLAppDataWrite(0x514d10) and dump 8192B from rsi/arg
-cat > /tmp/opencode/vfs_gdb.dump <<'GDB'
+cat > /tmp/vfs491/vfs_gdb.dump <<'GDB'
 set pagination off
 set history save off
 set confirm off
@@ -95,7 +95,7 @@ RUNDIR="${LOG_DIR}/run_gdb_$$"
 mkdir -p "${RUNDIR}"
 cd "${RUNDIR}"
 : > "${OUTDUMP}"
-echo "running: gdb -batch -x /tmp/opencode/vfs_gdb.dump --args ${TOOL} ${CMD} (VFSLOG=${OUTDUMP})"
+echo "running: gdb -batch -x /tmp/vfs491/vfs_gdb.dump --args ${TOOL} ${CMD} (VFSLOG=${OUTDUMP})"
 # LD_PRELOAD logged via usblog? use env similar to original
-LD_PRELOAD="${USBLOG}" VFSLOG="${OUTDUMP}" gdb -batch -x /tmp/opencode/vfs_gdb.dump --args "${TOOL}" ${CMD}
+LD_PRELOAD="${USBLOG}" VFSLOG="${OUTDUMP}" gdb -batch -x /tmp/vfs491/vfs_gdb.dump --args "${TOOL}" ${CMD}
 echo "Dump: ${OUTDUMP}"

@@ -74,7 +74,7 @@ Done on 2026-10-16 (`captures/getver.txt`), and it confirms the framing in
 `docs/protocol.md`:
 
 * the probe's descriptor reads appear as `GET_DESCRIPTOR STRING index=0..3`,
-  and index 1 reads back `002052041491` -- the same serial the probe prints,
+  and index 1 reads back the 12-hex-digit `iSerial` -- the same serial the probe prints,
 * our command is a 1-byte bulk OUT `01` on `0x01` (`S Bo:2:003:1 ... = 01`),
 * the reply is a 38-byte bulk IN on `0x81` with status 0, and its first 32
   bytes match the probe's dump byte for byte; the last 6 are lost to the

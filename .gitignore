@@ -3,6 +3,11 @@ build/
 captures/
 capture/dumps/
 *.pgm
+*.raw
+*.ct
+*.pt
+ssl_app.bin
+timeline.log
 
 # Third-party prior art, cloned on demand (see README)
 reference/

@@ -22,12 +22,12 @@ PARSER = HERE / "usbmon_parse.py"
 
 GETVER_REPLY = bytes.fromhex(
     "00 00 1a ef 52 4d 68 00 00 00 04 3c 01 03 00 01 0b 00 "
-    "00 20 52 04 14 91 01 30 00 00 00 00 01 81 05 fa 00 00 00 12"
+    "00 11 22 33 44 55 01 30 00 00 00 00 01 81 05 fa 00 00 00 12"
 )
 
-# the iSerial string descriptor read back in the live capture
+# synthetic iSerial string descriptor ("001122334455" in UTF-16LE)
 STRING_DESC = bytes.fromhex(
-    "1a033000 30003200 30003500 32003000 34003100 34003900 3100"
+    "1a033000 30003100 31003200 32003300 33003400 34003500 3500"
 )
 
 
@@ -48,16 +48,16 @@ def build_capture() -> str:
     return "\n".join(
         [
             # libusb descriptor reads: setup packet, then a short completion
-            "ffff8d18446250c0 30598108 S Ci:2:003:0 s 80 06 0300 0000 0004 4 <",
-            "ffff8d18446250c0 30598373 C Ci:2:003:0 0 4 = 04030904",
-            "ffff8d18446250c0 30599834 S Ci:2:003:0 s 80 06 0301 0409 00ff 255 <",
-            f"ffff8d18446250c0 30599982 C Ci:2:003:0 0 26 = {words(STRING_DESC)}",
+            "ffff800000000001 30598108 S Ci:2:003:0 s 80 06 0300 0000 0004 4 <",
+            "ffff800000000001 30598373 C Ci:2:003:0 0 4 = 04030904",
+            "ffff800000000001 30599834 S Ci:2:003:0 s 80 06 0301 0409 00ff 255 <",
+            f"ffff800000000001 30599982 C Ci:2:003:0 0 26 = {words(STRING_DESC)}",
             # our probe: GET_VERSION out on 0x01, reply in on 0x81
-            "ffff8d18446250c0 30600030 S Bo:2:003:1 -115 1 = 01",
-            "ffff8d18446250c0 30600096 C Bo:2:003:1 0 1 >",
-            "ffff8d18446250c0 30600113 S Bi:2:003:1 -115 38 <",
+            "ffff800000000001 30600030 S Bo:2:003:1 -115 1 = 01",
+            "ffff800000000001 30600096 C Bo:2:003:1 0 1 >",
+            "ffff800000000001 30600113 S Bi:2:003:1 -115 38 <",
             # the kernel caps data at 32 bytes: claim 38, deliver 32
-            f"ffff8d18446250c0 30600492 C Bi:2:003:1 0 38 = {words(GETVER_REPLY[:32])}",
+            f"ffff800000000001 30600492 C Bi:2:003:1 0 38 = {words(GETVER_REPLY[:32])}",
             # scan-line frames on 0x82 (full length here so the extractor works;
             # a real text capture would truncate these to 32 bytes as well)
             f"ffff8b0c1d2e3f42 30601000 C Bi:2:003:2 0:272 272 = {words(frame(0, True))}",

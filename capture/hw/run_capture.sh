@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Open client capture runner for VFS491
 # - Handshake + send capture command + read image on EP 0x82
-# - Self-logs to <script>_log.txt in LOG_DIR (default: /tmp/opencode)
+# - Self-logs to <script>_log.txt in LOG_DIR (default: /tmp/vfs491)
 set -euo pipefail
 
 SCRIPT="$(basename "$0")"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR="${LOG_DIR:-/tmp/opencode}"
+LOG_DIR="${LOG_DIR:-/tmp/vfs491}"
 LOG="${LOG_DIR}/${SCRIPT%.sh}_log.txt"
 mkdir -p "${LOG_DIR}"
 
@@ -16,7 +16,7 @@ if [[ -f "${LOG}" && $(stat -c%s "${LOG}" 2>/dev/null || echo 0) -gt 2000000 ]];
 fi
 
 # Vendor artifacts (from extract_hp_artifacts.py / hp_extract + capture)
-VNDIR="${VNDIR:-/tmp/opencode/vendor}"
+VNDIR="${VNDIR:-/tmp/vfs491/vendor}"
 P1="${P1:-${VNDIR}/patch1.bin}"
 P2="${P2:-${VNDIR}/patch2.bin}"
 PK="${PK:-${VNDIR}/cert_key.bin}"
@@ -28,7 +28,7 @@ CV="${CV:-${VNDIR}/slot0d_plain.bin}"
 CMD="${CMD:-02 20 01 ff 03 15 00 08 00 00 00 00 00 20 28 00 00}"
 
 # Image output
-IMG="${IMG:-/tmp/opencode/image.bin}"
+IMG="${IMG:-/tmp/vfs491/image.bin}"
 
 # Client
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

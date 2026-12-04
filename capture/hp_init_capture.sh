@@ -15,17 +15,17 @@
 #   capture/hp_init_capture.sh [HP_ROOT] [--] <tool command> [args...]
 #
 # Examples:
-#   sudo capture/hp_init_capture.sh /tmp/opencode/hp/root getstartinfo -doinit
-#   sudo capture/hp_init_capture.sh /tmp/opencode/hp/root getprintwait -doinit
+#   sudo capture/hp_init_capture.sh /tmp/vfs491/hp/root getstartinfo -doinit
+#   sudo capture/hp_init_capture.sh /tmp/vfs491/hp/root getprintwait -doinit
 #
 # HP_ROOT is the directory holding `usr/sbin/validity-sensor` (unpacked from
-# sp84530's RPM). Output goes to $OUTDIR (default /tmp/opencode). Never commit it.
+# sp84530's RPM). Output goes to $OUTDIR (default /tmp/vfs491). Never commit it.
 set -euo pipefail
 
-HP_ROOT=${HP_ROOT:-${1:-/tmp/opencode/hp/root}}
+HP_ROOT=${HP_ROOT:-${1:-/tmp/vfs491/hp/root}}
 if [[ ${1:-} && -d ${1:-} ]]; then shift; fi
 [[ ${1:-} == "--" ]] && shift
-OUTDIR=${OUTDIR:-/tmp/opencode}
+OUTDIR=${OUTDIR:-/tmp/vfs491}
 LOG=${LOG:-$OUTDIR/vfslog_init.txt}
 
 SRC=$HP_ROOT/usr/sbin/validity-sensor

@@ -5,7 +5,7 @@ extract_hp_artifacts.py -- regenerate the client's research inputs from a
 
 `parse_hp_usblog.py` only *prints* a trace; this tool writes the handful of
 files `tools/vfs491_ssl.c` and `tools/vfs491_session.c` consume.  They live
-outside the repo (`/tmp/opencode/patches`, wiped on reboot because /tmp is
+outside the repo (`/tmp/vfs491-patches`, wiped on reboot because /tmp is
 tmpfs); this makes them reproducible from a capture.
 
 It embeds **no vendor bytes**: you point it at a log you produced locally, and
@@ -37,8 +37,8 @@ recovers that constant from the binary and decrypts the blob; the constant is
 never written into the repo.
 
 Usage:
-    extract_hp_artifacts.py LOG --outdir /tmp/opencode/patches
-    extract_hp_artifacts.py LOG --outdir /tmp/opencode/patches --sensor-bin validity-sensor
+    extract_hp_artifacts.py LOG --outdir /tmp/vfs491-patches
+    extract_hp_artifacts.py LOG --outdir /tmp/vfs491-patches --sensor-bin validity-sensor
 """
 
 import argparse
@@ -160,7 +160,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log")
-    ap.add_argument("-o", "--outdir", default="/tmp/opencode/patches")
+    ap.add_argument("-o", "--outdir", default="/tmp/vfs491-patches")
     ap.add_argument("--sensor-bin", metavar="PATH", default=None,
                     help="your copy of the vendor validity-sensor binary; lets "
                          "this tool recover the GSKGlobal key and decrypt the "

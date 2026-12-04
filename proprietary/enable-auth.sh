@@ -10,8 +10,9 @@
 #   * Debian/Arch/everything else: adds `pam_fprintd.so` to the PAM service
 #     files directly, keeping a .vfs491-bak copy of each file it touches.
 #
-# pam_fprintd is `sufficient`: a good swipe authenticates, and anything else
-# falls through to the password prompt, which is always kept.
+# pam_fprintd is `sufficient` but is placed *after* the password module, so the
+# password is offered first and a good swipe is still accepted as a fallback.
+# Both methods remain available; neither replaces the other.
 #
 # Nothing here is destructive without a backup, and --undo reverses it.
 set -euo pipefail
@@ -63,6 +64,19 @@ if [ "${1:-}" = "--status" ]; then
     fi
   done
   [ "$found" = 1 ] || echo "  (no pam_fprintd in $PAMDIR)"
+  echo
+  vfs_say "auth order (password first?)"
+  for f in "$PAMDIR/system-auth" "$PAMDIR/password-auth"; do
+    [ -f "$f" ] || continue
+    fp="$(grep -n 'pam_fprintd\.so' "$f" 2>/dev/null | head -1 | cut -d: -f1)"
+    [ -n "$fp" ] || continue
+    unix_line="$(grep -n '^[[:space:]]*auth.*pam_unix\.so' "$f" 2>/dev/null | tail -1 | cut -d: -f1)"
+    if [ -n "$unix_line" ] && [ "$fp" -gt "$unix_line" ]; then
+      echo "  $f: pam_fprintd after pam_unix (password prompt first)"
+    else
+      echo "  $f: pam_fprintd before pam_unix (fingerprint tried first)"
+    fi
+  done
   exit 0
 fi
 
@@ -86,6 +100,66 @@ Install the PAM module first:
 Then re-run this script.
 EOF
   exit 1
+}
+
+# ---------------------------------------------------------------------------
+# helper: put pam_fprintd *after* the password module
+# ---------------------------------------------------------------------------
+# PAM evaluates auth rules in order. With pam_fprintd first, PAM tries the
+# fingerprint and only falls back to a password on failure/timeout. Moving it
+# after pam_unix makes the password the primary prompt while keeping a good
+# swipe as an accepted alternative ("sufficient" still short-circuits on
+# success). Existing module arguments and authselect conditionals are preserved.
+place_fprintd_after_password() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  vfs_sudo python3 - "$f" "$FP_LINE" "$MARK" <<'PY'
+import re
+import sys
+
+path, fallback, mark = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        src = fh.read().splitlines()
+except FileNotFoundError:
+    sys.exit(0)
+
+fp_re = re.compile(r'(^|\s)pam_fprintd\.so(\s|$)')
+auth_re = re.compile(r'^\s*auth\b')
+unix_re = re.compile(r'(^|\s)pam_unix\.so(\s|$)')
+deny_re = re.compile(r'(^|\s)pam_deny\.so(\s|$)')
+
+# Keep the existing line (including authselect {include ...} suffixes and any
+# module options); otherwise add our marked default.
+fp_line = next((ln for ln in src if fp_re.search(ln)),
+               fallback + "    " + mark)
+rest = [ln for ln in src if not fp_re.search(ln)]
+
+# Preferred: immediately after the last pam_unix auth rule.
+insert_at = None
+for i, ln in enumerate(rest):
+    if auth_re.match(ln) and unix_re.search(ln):
+        insert_at = i + 1
+# Otherwise: before pam_deny, i.e. still inside the auth block.
+if insert_at is None:
+    for i, ln in enumerate(rest):
+        if auth_re.match(ln) and deny_re.search(ln):
+            insert_at = i
+            break
+# Otherwise: after the last auth rule, or at the top if there is no auth block.
+if insert_at is None:
+    for i, ln in enumerate(rest):
+        if auth_re.match(ln):
+            insert_at = i + 1
+if insert_at is None:
+    insert_at = 0
+
+out = rest[:insert_at] + [fp_line] + rest[insert_at:]
+data = "\n".join(out) + "\n"
+if data != "\n".join(src) + "\n":
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(data)
+PY
 }
 
 # ---------------------------------------------------------------------------
@@ -171,9 +245,32 @@ use_authselect=no
 if command -v authselect >/dev/null 2>&1 && authselect current >/dev/null 2>&1; then
   profile="$(authselect current 2>/dev/null | awk -F': ' '/Profile ID/{print $2}')"
   if authselect list-features "$profile" 2>/dev/null | grep -q with-fingerprint; then
-    vfs_say "authselect detected: enabling with-fingerprint (tracked + reversible)"
-    vfs_sudo authselect enable-feature with-fingerprint
-    vfs_say "enabled"
+    if authselect is-feature-enabled with-fingerprint >/dev/null 2>&1; then
+      vfs_say "authselect detected: with-fingerprint already enabled"
+    else
+      vfs_say "authselect detected: enabling with-fingerprint (tracked + reversible)"
+      vfs_sudo authselect enable-feature with-fingerprint
+      vfs_say "enabled"
+    fi
+
+    # The generated /etc/pam.d/* files are symlinks; reorder the profile
+    # template instead so apply-changes keeps the change.
+    reordered=no
+    for tf in system-auth password-auth; do
+      tmpl="/etc/authselect/$profile/$tf"
+      [ -f "$tmpl" ] || continue
+      grep -q pam_fprintd "$tmpl" 2>/dev/null || continue
+      vfs_say "moving pam_fprintd after pam_unix in $tmpl"
+      place_fprintd_after_password "$tmpl"
+      reordered=yes
+    done
+    if [ "$reordered" = no ] && grep -rq pam_fprintd "/usr/share/authselect/$profile/" 2>/dev/null; then
+      vfs_warn "profile '$profile' is vendor-owned (read-only); cannot reorder it"
+      vfs_warn "  create a writable copy with the same features, then re-run:"
+      vfs_warn "    sudo authselect create-profile vfs491 --base-on '$profile'"
+      vfs_warn "    sudo authselect select custom/vfs491 with-fingerprint"
+    fi
+    vfs_sudo authselect apply-changes
     use_authselect=yes
   else
     vfs_warn "profile '$profile' has no 'with-fingerprint' feature; using direct PAM edits"
@@ -203,10 +300,6 @@ POLKIT
   for s in $SERVICES; do
     f="$PAMDIR/$s"
     [ -f "$f" ] || continue
-    if grep -q pam_fprintd "$f" 2>/dev/null; then
-      echo "  already wired: $f"
-      continue
-    fi
     # A symlinked PAM file (e.g. Fedora's authselect-managed ones) points at a
     # shared target that other services also use. Editing through the link would
     # modify that shared file with no symmetric backup, so refuse and say why.
@@ -219,23 +312,17 @@ POLKIT
     fi
     # back up once (regular file at this point)
     [ -f "$f.vfs491-bak" ] || vfs_sudo cp "$f" "$f.vfs491-bak"
-    # Insert our auth line after the first 'auth' line (usually pam_unix/include).
-    vfs_sudo python3 - "$f" "$FP_LINE" "$MARK" <<'PY'
-import sys, re
-path, line, mark = sys.argv[1], sys.argv[2], sys.argv[3]
-src = open(path).read().splitlines()
-out, inserted = [], False
-for ln in src:
-    out.append(ln)
-    if not inserted and re.match(r'\s*auth\b', ln):
-        out.append(line + "    " + mark)
-        inserted = True
-if not inserted:                      # no auth line: prepend one
-    out.insert(0, line + "    " + mark)
-open(path, "w").write("\n".join(out) + "\n")
-PY
-    echo "  wired: $f"
-    touched=$((touched + 1))
+    before="$(vfs_sudo sha256sum "$f" 2>/dev/null | awk '{print $1}')"
+    # Insert after pam_unix (password first), not merely after the first auth
+    # line. Idempotent: an already-correct file is left byte-identical.
+    place_fprintd_after_password "$f"
+    after="$(vfs_sudo sha256sum "$f" 2>/dev/null | awk '{print $1}')"
+    if [ "$before" = "$after" ]; then
+      echo "  already wired (password first): $f"
+    else
+      echo "  wired (password first): $f"
+      touched=$((touched + 1))
+    fi
   done
   [ "$touched" -gt 0 ] && vfs_say "wired $touched PAM service file(s)"
 fi
@@ -267,7 +354,7 @@ Done. Fingerprint is now offered for:
   * sudo, su, login               (${PAMDIR})
   * polkit privilege prompts      (${PAMDIR}/polkit-1)
   * your display manager:         ${greeter_name}
-The password prompt is always still available.
+Password is prompted first; a recognized fingerprint is still accepted.
 
 Test, easiest first (swipe when the sensor is armed; 'SWIPE NOW' in the bridge log):
   sudo true
