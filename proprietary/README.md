@@ -16,13 +16,24 @@ reason: the swipe data is **AES-encrypted end to end** and the image is produced
 by HP's proprietary motion-compensated reconstruction (`IR*`). Both live only in
 HP's binary, so the community-proven split is used here too:
 
+(The encryption half is now solved: the key/IV ride in the `0x02` capture
+command's security-params blob, `tools/vfs491_ssl.c --cmd-file ... --decrypt`
+can replay HP's command and decrypt the stream, and
+`proprietary/dump-capture-cmd` records a reference pair from one vendor swipe.
+The remaining open piece is replacing HP's `IR*` reconstruction. See
+`../docs/ssl-notes.md`.)
+
 ```
-sudo/fprintd ── libfprint virtual_image (stock Fedora, FP_VIRTUAL_IMAGE socket)
+sudo/fprintd ── libfprint virtual_image (stock distro, FP_VIRTUAL_IMAGE socket)
              ◀── vfs491-bridge.service (root): waits for finger-needed
-                    └── capture.py: gdb + harvest.py
-                          └── HP validity-sensor 4.5-136 (gate-patched)
-                              → SSL session + capture + reconstruction
-                              → gdb stops at IRqualityDetermination, lifts 200x300 image
+                    ├── Default (Option 1, warm zero-gdb worker):
+                    │     PersistentWorker + libvfs491_shim.so (LD_PRELOAD)
+                    │       └── validity-sensor-unlocked initialized ONCE at boot
+                    │           → warm SSLv3 session (~0.15 s arming, no gdb)
+                    │           → clean VCSFW 0x04 abort on password/cancel
+                    └── Open mode (Option 2, VFS491_OPEN_BIN + VFS491_SSL_APP):
+                          build/vfs491_ssl + tools/vfs491_reconstruct.c
+                            → open SSLv3 + concurrent EP81/82 + 2-band IR -> PGM
              → NBIS minutiae + bozorth3 match
 ```
 
@@ -36,8 +47,8 @@ Nothing here is distro-specific. The install path needs:
 
 | Need | Why | Notes |
 |---|---|---|
-| Python 3 | the bridge, capture and harvest scripts | ≥3.6 |
-| `gdb` | drives HP's tool to grab the reconstructed image | required |
+| Python 3 | the bridge and capture scripts | ≥3.6 |
+| a C compiler (`cc`/`gcc`/`clang`) | builds `libvfs491_shim.so` (zero-`gdb` persistent worker) | falls back to `gdb` + `harvest.py` if absent |
 | systemd | the bridge runs as a service | optional; you can run it by hand |
 | one RPM unpacker | to open HP's SoftPaq | `rpm2cpio`+`cpio`, `bsdtar`, `7z`, **or just Python 3** |
 | `python3-dbus`, `python3-gobject` | the bridge listens on fprintd's D-Bus signal | required for auth |
@@ -78,21 +89,24 @@ committed**.
 ## Using it for authentication
 
 `./enable-auth.sh` installs `fprintd-pam` (provides `pam_fprintd.so`, which
-`fprintd` alone does not ship) and wires `pam_fprintd` into PAM. `pam_fprintd`
-is `sufficient`, so a swipe can authenticate but the password prompt is always
-still there.
+`fprintd` alone does not ship) and wires `pam_fprintd` into PAM. It is placed
+*after* `pam_unix`, so the password is prompted first and a recognized
+fingerprint is still accepted as a fallback. The module stays `sufficient`:
+either method can authenticate, and neither replaces the other.
 
 How it wires depends on the distro, and it reports what it did:
 
 | Distro | Mechanism |
 |---|---|
-| Fedora / RHEL | `authselect enable-feature with-fingerprint` (tracked, reversible) |
-| Debian / Arch / other | edits the PAM service files directly, keeping `*.vfs491-bak` backups |
+| Fedora / RHEL | `authselect enable-feature with-fingerprint`, then reorders the profile template so `pam_fprintd` follows `pam_unix`; `authselect apply-changes` regenerates the PAM files (tracked, reversible) |
+| Debian / Arch / other | edits the PAM service files directly, placing `pam_fprintd` after `pam_unix`, keeping `*.vfs491-bak` backups |
 
 PAM files that are *symlinks* into a shared target (Fedora's authselect-managed
-`system-auth` and friends) are skipped with a warning rather than edited through
-the link, since that would change a file other services share without a matching
-backup. Use `authselect` for those.
+`system-auth` and friends) are never edited through the link. The script edits
+the profile template under `/etc/authselect/` and applies it instead, since
+editing the generated target would change a file other services share without a
+matching backup. Vendor-owned profiles in `/usr/share/authselect/` are
+read-only; the script says how to create a writable copy if you are using one.
 
 | Target | PAM service(s) |
 |---|---|
@@ -138,9 +152,10 @@ Measured on this machine (one capture, from tool start to image):
 | capture + reconstruct | **~0.14 s** | the sensor itself is fast |
 
 So a capture is ~4–5 s wall-clock, but **~2.1 s is fixed overhead** and the rest is
-the swipe itself. The **armed signal** (`SensorGetPrintWait` at `0x43eb20`, entered
-once init finishes) fires at ~2.0 s and is what the bridge uses to print
-`SWIPE NOW`, instead of guessing — swipe at that point and the first try lands.
+the swipe itself. The **armed signal** (`scsSensorPostFingerprintBufferEx` at `0x4ecd20`,
+entered once init, baseline sampling, and `GetFingerprint` setup finish) fires at ~2.0 s
+and is what the bridge uses to print `SWIPE NOW`, instead of guessing — swipe at that
+point and the first try lands.
 
 Init is redone on every capture (the sensor does not cache it), so a repeated
 capture is not faster. The path is deliberately **one attempt per prompt**: a blind
@@ -184,9 +199,9 @@ The sysfs node (`3-1.1`, `1-1.4`, ...) is specific to your USB topology and
 differs between machines, docks and reboots, which is why we match on
 `138a:003d` instead of hard-coding it.
 
-> Note: `sudo` here will itself offer a fingerprint first (that is the point of
-> this project), so it can pause for a swipe before the command runs. Use
-> `sudo -n` if you want it to fail fast instead.
+> Note: `sudo` here asks for a password first. Press Enter without a password to
+> skip to the fingerprint prompt if you want to swipe instead of type. Use
+> `sudo -n` if you want it to fail fast without prompting.
 
 ## Cold-boot ordering
 
@@ -200,7 +215,9 @@ the bridge is listening and the first login attempt times out.
 
 | File | Purpose |
 |---|---|
-| `harvest.py` | gdb script: breakpoint at `IRqualityDetermination` (`0x4689b0`), copies the assembled image out; touches `$VFS_ARMED` when `SensorGetPrintWait` is entered |
+| `harvest.py` | gdb script: breakpoint at `IRqualityDetermination` (`0x4689b0`), copies the assembled image out; touches `$VFS_ARMED` when `scsSensorPostFingerprintBufferEx` (`0x4ecd20`) is entered |
+| `dump_capture_cmd.py` | gdb script: dumps a live `0x02` capture command plus the EP `0x82` ciphertext and plaintext from one vendor swipe (research) |
+| `dump-capture-cmd` | wrapper: `sudo proprietary/dump-capture-cmd OUTDIR` |
 | `capture.py` | one swipe → PGM, via gdb + `harvest.py` |
 | `bridge.py` | event-driven: one capture per `finger-needed`, delivers to the `virtual_image` socket; logs `SWIPE NOW` on the armed signal; re-enumerates and retries once on a failed or truncated capture |
 | `vfs491-recover` | puts the sensor in a known-good state: finds it by USB ID, re-enumerates it, and keeps it out of autosuspend |
@@ -212,6 +229,148 @@ the bridge is listening and the first login attempt times out.
 Adapted from [saifulmd0/vfs495-linux](https://github.com/saifulmd0/vfs495-linux)
 and [mbtech-nl/nixos-validity-VFS491](https://github.com/mbtech-nl/nixos-validity-VFS491)
 (both MIT).
+
+## Research: the open capture path
+
+Goal: replace the per-swipe vendor process with `driver/vfs491.c`. Two things
+were missing: the image AES key, and HP's reconstruction. The key is now
+understood (carried in the capture command), so the next step is to prove the
+open replay end-to-end.
+
+```bash
+# 1. free the sensor, then dump one vendor swipe (root)
+sudo systemctl stop vfs491-bridge.service
+sudo proprietary/dump-capture-cmd /tmp/vfs491-capture
+#    -> capture_cmd.bin  exact GetFingerprint command (with this swipe's key/IV)
+#    -> cmdNNN_lenNNN.bin every command in send order (for analysis)
+#    -> ep82.ct          EP 0x82 ciphertext
+#    -> ep82.pt          HP's in-place-decrypted plaintext (reference)
+
+# 2. re-enumerate: the vendor run leaves the bulk endpoints halted, and the
+#    open client will otherwise see GET_VERSION empty + LIBUSB_ERROR_PIPE
+sudo /usr/libexec/vfs491/vfs491-recover --reset
+
+# 3a. LIVE CAPTURE (quick): replay just cmd001 + the final "all remaining"
+#     request.  The tool prompts "*** SWIPE NOW ***" --swipe-wait seconds
+#     (default 2) just before the final live read, then reads for up to 10 s.
+#     --capture-delay is the pause after the first capture command.
+sudo ./build/vfs491_ssl /path/patch1.bin /path/patch2.bin \
+     --pubkey /path/cert_key.bin --cke-key /path/cke_key.bin \
+     --cv-key /path/slot0d_plain.bin \
+     --replay-dir /tmp/vfs491-capture --replay-pair \
+     --swipe-wait 6 --capture-delay 0 --stream-seconds 3 \
+     --image-out /tmp/vfs491-capture/open.pt
+
+# 3b. replay every captured capture command (cmd001/009/010/011) and decrypt
+#     each request's segment with its own key/IV.  unlock skips the patch
+#     upload when GET_VERSION says the patches are already resident.
+sudo ./build/vfs491_ssl /path/patch1.bin /path/patch2.bin \
+     --pubkey /path/cert_key.bin --cke-key /path/cke_key.bin \
+     --cv-key /path/slot0d_plain.bin \
+     --replay-dir /tmp/vfs491-capture \
+     --stream-seconds 3 \
+     --image-out /tmp/vfs491-capture/open.pt
+
+# 3c. faithful state machine: also send the vendor's control commands
+#     (cmd002-cmd008), draining and reporting EP 0x82 after each and
+#     surviving a STALL, with inter-command pacing.
+sudo ./build/vfs491_ssl /path/patch1.bin /path/patch2.bin \
+     --pubkey /path/cert_key.bin --cke-key /path/cke_key.bin \
+     --cv-key /path/slot0d_plain.bin \
+     --replay-dir /tmp/vfs491-capture --replay-all --cmd-gap 120 \
+     --swipe-wait 3 --capture-delay 0 --stream-seconds 3 \
+     --image-out /tmp/vfs491-capture/open.pt
+
+# 3d. most faithful: replay the vendor's complete ordered AppData stream
+#     (ssl_app.bin).  Includes cmd002-008 and the 0x12 scan-config record;
+#     the 0x06/0x1a/0x1f patch records are replayed too (the vendor re-uploads
+#     them in-session; use --ssl-skip-patch only as a diagnostic).  File 0x17
+#     polls are replaced by the live poll loop; trailing 0x04 records replay
+#     after the swipe.
+sudo ./build/vfs491_ssl /path/patch1.bin /path/patch2.bin \
+     --pubkey /path/cert_key.bin --cke-key /path/cke_key.bin \
+     --cv-key /path/slot0d_plain.bin \
+     --ssl-app /tmp/vfs491-capture/ssl_app.bin \
+     --swipe-wait 2 --stream-seconds 3 --poll-debug \
+     --image-out /tmp/vfs491-capture/open.pt
+
+# 4. compare: the plaintext must match HP's reference byte-for-byte
+wc -c /tmp/vfs491-capture/ep82.pt /tmp/vfs491-capture/open.pt
+cmp /tmp/vfs491-capture/ep82.pt /tmp/vfs491-capture/open.pt
+
+# offline equivalent (no sensor, same per-segment decryption):
+./build/vfs491_ssl --in-file /tmp/vfs491-capture/ep82.ct \
+     --replay-dir /tmp/vfs491-capture --image-out /tmp/open.pt
+cmp /tmp/vfs491-capture/ep82.pt /tmp/open.pt
+```
+
+The swipe is fetched in chunks and **each chunk request re-keys the stream**.
+`--replay-dir` sends the commands in order; after every command carrying the
+110-byte security-params blob it reads that command's EP `0x82` segment and
+CBC-decrypts it with that command's own key/IV.  By default only those capture
+commands are sent (`cmd001`, `cmd009`, `cmd010`, `cmd011`).  The vendor's control
+commands (`cmd002`-`cmd008`) carry no keyed segment but are part of the sensor's
+capture state machine, so `--replay-all` restores the faithful sequence (draining
+and reporting EP `0x82` after each non-blob command, clearing a halt and
+continuing), and `--cmd-gap MS` paces them.  `--replay-pair` (cmd001 + final "all
+remaining") is a 2-command fallback.
+
+The vendor arms/configures the sensor with the earlier commands and issues the
+final `02 10 01 00` "all remaining" request as the live streaming read (row
+counters show `cmd009`/`cmd010` each return a self-contained 20-line block,
+while `cmd011` carries the multi-thousand-line swipe).  The replay therefore
+prints `SWIPE NOW` and waits `--swipe-wait` seconds (default 2) *just before that
+final read*.  `--capture-delay` (default 0) pauses after the first capture
+command, and `--cmd-gap MS` paces the commands.  The final read is then
+**polled**: the vendor sends a one-byte `GetFingerState` (`0x17`) every ~52 ms
+while a separate reader drains EP `0x82`, and that is what keeps the sensor
+streaming.  The open client sends the command with only a short EP `0x81` wait
+(because `scsSend` is asynchronous) and interleaves a sealed `0x17` poll with
+short EP `0x82` drains, then decrypts the whole accumulated stream once.
+`--stream-seconds N` bounds the poll window; `0` (default) stops 0.6 s after the
+stream goes quiet (hard cap 4 s).  `--poll-ms MS` changes the cadence (default
+50, vendor ~52).
+
+`--ssl-app FILE` replays the vendor's complete ordered post-handshake AppData
+stream instead of the `cmd*.bin` subset.  The dumper saves it as 4-byte
+little-endian length + plaintext payload pairs; every record is sealed and sent
+in order.  This restores the 57-byte `0x12` scan-config record, the `0x1a`
+unloads and the `0x06 02` patch/DB uploads that surround the capture commands.
+The file's own `0x17` polls are skipped in favour of `poll_capture()`, and the
+swipe prompt fires just before the `0x12` record so only ~0.4 s separates `GO`
+from the live capture.  `--ssl-start N` / `--ssl-end N` pick a record range.
+The patch/DB/SPI records are **replayed**, because the vendor re-uploads them
+inside the session; the 405-byte DB record before `cmd001` is required for its
+segment.  `--ssl-skip-patch` skips them as a deliberate diagnostic, and
+`--ssl-commands-only` keeps just the `0x02` commands plus `0x12`.
+`--ssl-skip-list N` / `--ssl-skip-list A-B,C` skips individual records or
+ranges; `--ssl-debug` prints every decrypted command reply and `--reply-ms N`
+sets the reply timeout (default 250 ms).  Replies are asynchronous: only a
+capture record blocks for its ACK (the sensor releases EP `0x82` after it),
+while upload/control replies are pumped during the inter-command gap; an
+in-session `0x1f` SPI read is drained on EP `0x82` before EP `0x81` is read.
+`--sync-ack` restores the old block-for-every-ACK behaviour.  EP `0x81` is
+always read in large chunks and reassembled on TLS record boundaries (a short
+header-only bulk read would make the controller discard the rest of the
+packet).  `--ssl-frag N` splits a large AppData
+write into TLS records of at most N bytes (a probe; the vendor sends one record
+per write, up to 0x4000 bytes).
+`--poll-debug` prints the first decrypted `0x17` replies to help identify the
+finger-state byte.
+
+In the measured run the segments were
+288 B (`cmd001`, one line), 5,712 B (`cmd009`, 21 lines), 5,712 B (`cmd010`, 21
+lines) and 1,722,576 B (`cmd011`, all remaining) — byte-for-byte identical to
+HP's `ep82.pt`.  `--cmd-file … --decrypt` still handles just the
+first segment. The dumper only starts recording EP `0x82` at the first command
+that carries the blob, and pairs each ciphertext chunk with its plaintext, so
+the reference files are the same length.  Hardware-free check of that machinery:
+`./build/vfs491_ssl --capselftest` (also run by `make test`).
+
+The replay command is intentionally a dump of HP's own bytes for now; making it
+reconstructible from the `0x1f` flash reads alone is the remaining protocol
+work, as is replacing `IR*`. The vendor path above stays the supported one until
+both are done.
 
 ## How images reach fprintd
 

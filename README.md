@@ -11,18 +11,27 @@ the user supplies and are never committed here.
 
 Status: **working on hardware.** Two paths are documented here.
 
-* **Working path (in use):** HP's proprietary tool handles the sensor's secure
-  session + capture + reconstruction, and an open, event-driven bridge feeds the
-  finished image to stock libfprint's `virtual_image` driver. `fprintd-enroll`
-  completes and `fprintd-verify` returns **`verify-match`** (scores 175/40 and
-  55/40 against a threshold of 40). See [`proprietary/`](proprietary/README.md).
+* **Working path (in use, zero-`gdb` warm daemon):** `proprietary/vfs491_shim.c`
+  (`libvfs491_shim.so`) drives HP's `validity-sensor` **in-process via
+  `LD_PRELOAD`**, initializing the sensor and SSLv3 session **once at service
+  startup** instead of spawning `gdb` and cold-resetting on every swipe. When a
+  prompt is cancelled (for example when you enter a password first), it sends a
+  clean VCSFW `0x04` `AbortFingerprint` instead of `SIGKILL`, and streams
+  finished `200×300` images to stock libfprint's `virtual_image` socket. See
+  [`proprietary/`](proprietary/README.md).
 
-* **Open driver (protocol proven):** the native libfprint driver in
-  `driver/vfs491.c` opens the sensor, uploads HP's RAM patches, completes the
-  SSLv3 session, and arms/reads capture. It is kept as the research path toward
-  a fully open driver; an audit showed the EP `0x82` swipe stream is
-  AES-encrypted and needs HP's `IR*` reconstruction, which is why the working
-  path delegates capture to the vendor tool.
+* **Open capture + 2-band reconstruction (`tools/vfs491_ssl.c` +
+  `tools/vfs491_reconstruct.c`):** complete open-source host implementation:
+  sensor unlock, mutual-auth SSLv3 handshake, concurrent EP `0x81`/`0x82` USB
+  reader threads with synchronous command ACKs and automatic `0x1a`
+  unload-before-`0x06` protection, fresh CSPRNG per-segment AES-256-CBC
+  decryption, DLI scanline unpacking/descrambling, and **2-band (`cols 0..199`
+  primary + `cols 200..263` 8-row-offset navigation array) motion-compensated
+  reconstruction** with capacitive ridge inversion — verified against stock
+  libfprint's NBIS `mindtct` + `bozorth3` matcher (**scores 140/40 and 162/40**
+  across 2× speed changes, opposite lateral skew, and reversed swipe direction;
+  impostor **7/40**). Set `VFS491_OPEN_BIN` + `VFS491_SSL_APP` on
+  `vfs491-bridge` to switch the daemon to 100% open host code.
 
 The vendor patch blobs are **not** part of this repo: they are loaded at
 runtime from `/usr/libexec/vfs491/` (override with `FP_VFS491_DIR`). See
@@ -68,8 +77,9 @@ instead of assuming one, and prints the package name of the PAM module if it is
 missing.
 
 Fingerprint is offered for `sudo`, `su`, `login`, the greeter, the lock screen,
-and polkit prompts. `pam_fprintd` is `sufficient`, so the password prompt always
-remains as a fallback. Details in [`proprietary/README.md`](proprietary/README.md).
+and polkit prompts. `pam_fprintd` is wired *after* the password module, so the
+password is prompted first and a recognized fingerprint is accepted as a
+fallback. Details in [`proprietary/README.md`](proprietary/README.md).
 
 ## Why it has to be written from scratch
 
@@ -190,7 +200,7 @@ supply (see `docs/ssl-notes.md`); the patch bytes never enter this repo:
 ```bash
 # needs write access to the sensor node (run as root or add a udev rule)
 sudo ./build/vfs491_session unlock \
-        /tmp/opencode/patches/patch1.bin /tmp/opencode/patches/patch2.bin
+        /tmp/vfs491-patches/patch1.bin /tmp/vfs491-patches/patch2.bin
 ```
 
 It uploads patch #1, does the two `0x1f` reads, uploads patch #2, then sends our
@@ -206,8 +216,8 @@ see `docs/ssl-notes.md`). No vendor bytes are compiled in:
 
 ```bash
 sudo ./build/vfs491_ssl \
-        /tmp/opencode/patches/patch1.bin /tmp/opencode/patches/patch2.bin \
-        --pubkey /tmp/opencode/patches/sensor_pubkey.bin
+        /tmp/vfs491-patches/patch1.bin /tmp/vfs491-patches/patch2.bin \
+        --pubkey /tmp/vfs491-patches/sensor_pubkey.bin
 ```
 
 It tries both modulus byte orders in one run (`--modle` / `--modbe` to pin one)

@@ -18,7 +18,8 @@ CRYPTO_LIBS   := $(shell $(PKG_CONFIG) --libs   libcrypto 2>/dev/null || echo -l
 
 CFLAGS += $(LIBUSB_CFLAGS)
 
-all: $(BUILD)/vfs491_probe $(BUILD)/vfs491_session $(BUILD)/vfs491_ssl
+all: $(BUILD)/vfs491_probe $(BUILD)/vfs491_session $(BUILD)/vfs491_ssl \
+     $(BUILD)/vfs491_reconstruct $(BUILD)/libvfs491_shim.so
 
 $(BUILD)/vfs491_probe: tools/vfs491_probe.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LIBUSB_LIBS)
@@ -26,8 +27,14 @@ $(BUILD)/vfs491_probe: tools/vfs491_probe.c | $(BUILD)
 $(BUILD)/vfs491_session: tools/vfs491_session.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LIBUSB_LIBS)
 
-$(BUILD)/vfs491_ssl: tools/vfs491_ssl.c | $(BUILD)
-	$(CC) $(CFLAGS) -DOPENSSL_SUPPRESS_DEPRECATED -o $@ $< $(LIBUSB_LIBS) $(CRYPTO_LIBS)
+$(BUILD)/vfs491_ssl: tools/vfs491_ssl.c tools/vfs491_reconstruct.c tools/vfs491_reconstruct.h | $(BUILD)
+	$(CC) $(CFLAGS) -DOPENSSL_SUPPRESS_DEPRECATED -o $@ tools/vfs491_ssl.c tools/vfs491_reconstruct.c $(LIBUSB_LIBS) $(CRYPTO_LIBS) -lm -lpthread
+
+$(BUILD)/vfs491_reconstruct: tools/vfs491_reconstruct_cli.c tools/vfs491_reconstruct.c tools/vfs491_reconstruct.h | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -o $@ tools/vfs491_reconstruct_cli.c tools/vfs491_reconstruct.c -lm
+
+$(BUILD)/libvfs491_shim.so: proprietary/vfs491_shim.c | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -shared -fPIC -o $@ $< -ldl -lpthread
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -41,7 +48,7 @@ run-session: $(BUILD)/vfs491_session
 # Reproduce HP's init (patches come from files *you* supply -- vendor IP stays
 # outside the repo).  Needs write access to the sensor node (root, or a udev
 # rule); this target does not use sudo, so run it as root yourself.
-#   make run-unlock P1=/tmp/opencode/patches/patch1.bin P2=/tmp/opencode/patches/patch2.bin
+#   make run-unlock P1=/tmp/vfs491-patches/patch1.bin P2=/tmp/vfs491-patches/patch2.bin
 run-unlock: $(BUILD)/vfs491_session
 	./$(BUILD)/vfs491_session unlock $(P1) $(P2) $(EXTRA)
 
@@ -54,8 +61,11 @@ clean:
 	rm -rf $(BUILD)
 
 # Hardware-free self-tests: no sensor, no root, no fprintd.
-test:
+test: $(BUILD)/vfs491_ssl $(BUILD)/vfs491_reconstruct $(BUILD)/libvfs491_shim.so
 	python3 capture/selftest.py
 	python3 proprietary/selftest.py
+	./$(BUILD)/vfs491_ssl --capselftest
+	./$(BUILD)/vfs491_reconstruct --selftest
+	python3 tools/reconstruct_selftest.py
 
 .PHONY: all run run-session run-unlock run-ssl clean test

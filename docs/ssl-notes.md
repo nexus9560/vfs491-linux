@@ -198,11 +198,37 @@ inner hash. seq starts at 0 and increments per record. Payload is padded to a
 16-byte AES block (SSLv3 padding, last byte = padlen-1), then AES-CBC with
 client_key / client_IV, chaining the previous ciphertext block as the next IV.
 
-**Image data stays plaintext.** Even with the session up, the swipe image on
-EP `0x82` is not encrypted by this layer (the VFS495 measured full-entropy data
-there, so on that chip the *sensor* encrypts the image separately under keys
-derived from the session; `nixos-validity-VFS491` measured the same for the
-491). Either way the keys are needed.
+**Image data is encrypted separately.** The session layer does not encrypt
+EP `0x82`; instead the *capture command* carries a fresh host-generated AES key
+and IV, and the sensor CBC-encrypts the swipe stream under it. With the open
+driver's minimal 17-byte `0x02` command (no security-params blob) the sensor
+falls back to plaintext -- which is why the old open captures decode but show no
+ridge structure. HP's command includes the 110-byte security-params blob, so its
+stream must be decrypted before the 288-byte frames make sense.
+
+### Security-params blob (110 bytes, `0x6e`)
+
+Located somewhere in the capture command; found by pattern, not a fixed offset:
+
+```
+06 00 6a 00 | key[32] | iv[32] | zeros[32] | 0000 | 00 03 00 00 | len | 01
+^ +0x00       ^ +0x04    ^ +0x24   ^ +0x44      ^+0x64  ^ +0x68      ^+0x6c ^+0x6d
+```
+
+Confirmed from `scsGetSecurityParams` (`0x4fd740`): it writes `06 00` / `6a 00`
+at the base, zeroes `0x6a` bytes at `+0x04`, puts `0x300` at `+0x68`, then the
+length code at `+0x6c` and `01` at `+0x6d`; key/IV are copied from
+`ctx+0x4b8` / `ctx+0x4d8` (32 bytes each) afterwards.  Total `0x6e` = 110.
+
+* `key`/`iv` come from `_scsSensorFpEncInit` (`0x4eb7f0`), which fills
+  `ctx+0x4b8` and `ctx+0x4d8` with 32 random bytes each via `palCryptoRng`.
+* `len_code` is the session key length / 8: `1` = AES-128, `2` = AES-192,
+  `4` = AES-256 (not a byte count).
+* `scsSensorDecryptFingerprint` (`0x4fd640`) decrypts each received chunk in
+  place and saves the last 16 *ciphertext* bytes as the next IV, i.e. ordinary
+  CBC continuity. Decrypting the concatenation of all chunks with the initial IV
+  reproduces the plaintext exactly.
+
 
 ## Reproducing this with open code
 
@@ -453,14 +479,180 @@ CV and reports `verify=OK`.
 * The `reference/vfs495-linux` FINDINGS note the fingerprint-capture command is
   `0x02` and that it is **refused (status 0x0404) unless an SSL session is
   active** -- consistent with everything above.
-* The sensor streams the fingerprint **plaintext** on EP `0x82` (the SSL layer
-  protects only the EP `0x01`/`0x81` command channel).
+* The sensor streams the fingerprint on EP `0x82`, CBC-encrypted under the key/IV
+  carried in the capture command's security-params blob (see above).  Without
+  that blob the stream is plaintext but not matcher-quality (calibration/config
+  is missing too).  The swipe is fetched in several requests, and **every request
+  that carries a security-params blob re-keys the stream**: the CBC IV restarts
+  from that command's IV at its segment boundary.  A single key therefore only
+  decrypts the first segment.
 * `scsSensorSendGetFingerprint_V4` (0x5065f0) builds the capture command:
   `palRealMalloc`, `movb $0x2,(%rsi)`, then two `palHostToSensor16` words
-  (`0x0120`, `0x03ff`=1023 lines) and a trailing print-config blob.
+  (`0x0120`, `0x03ff`=1023 lines), plus the print-param, config-reply, FP
+  buffering, calibration and security-params blobs in a fixed order.  The
+  security params are appended only when print-config flag bit 2 is set.
 
-`build/vfs491_ssl --cmd <hex> --image` sends an arbitrary VCSFW command inside
-the session and then drains EP 0x82.
+### Replaying HP's capture command
+
+Two ways to get the command:
+
+1. **Live dump (best).**  With the bridge stopped, run
+   `sudo proprietary/dump-capture-cmd OUTDIR`.  It runs HP's tool under gdb,
+   breaks just before `scsSend` at `0x50739f`, and records every command.  It
+   saves the one carrying the security-params blob (the arm/capture command) as
+   `OUTDIR/capture_cmd.bin`, plus `OUTDIR/ep82.ct` (EP `0x82` ciphertext) and
+   `OUTDIR/ep82.pt` (the same stream after HP's in-place decrypt, written only
+   for chunks that decrypted successfully so the pair has equal length).
+   A vendor run leaves the endpoints halted, so re-enumerate before the replay:
+   `sudo /usr/libexec/vfs491/vfs491-recover --reset`.
+
+2. **Rebuild it** from the sensor's own `0x1f` reads + print config once the
+   remaining blobs are understood (still open).
+
+Then replay it through the open client and decrypt with the embedded keys.
+
+The single-command form only covers the first segment:
+
+```
+sudo ./build/vfs491_ssl P1 P2 --pubkey SENSOR_MOD.bin \
+     --cmd-file OUTDIR/capture_cmd.bin --decrypt --image-out OUTDIR/open.pt
+```
+
+The real replay uses the whole captured command directory.  Each `cmdNNN_*.bin`
+is sent in order as AppData; after every command that carries a security-params
+blob the tool reads that command's EP `0x82` segment and decrypts it with that
+command's own key/IV, appending the plaintext:
+
+```
+sudo ./build/vfs491_ssl P1 P2 --pubkey CERT.bin --cke-key SERVER.bin \
+     --cv-key CLIENT_KEY.bin --replay-dir OUTDIR --image-out OUTDIR/open.pt
+```
+
+By default the replay sends **only** the commands that carry a security-params
+blob (`cmd001`, `cmd009`, `cmd010`, `cmd011`).  The vendor's interleaved control
+commands (`cmd002`-`cmd008`) contribute no keyed EP `0x82` segment, but they are
+part of the sensor's capture state machine, so skipping them is a diagnostic
+shortcut, not a faithful capture.  `--replay-all` restores the full sequence:
+after every non-blob command it drains and reports EP `0x82`, clears the halt if
+the endpoint stalls, and keeps going.  `--replay-pair` sends only `cmd001` + the
+final `02 10 01 00` "all remaining" request (a 2-command fallback).  A STALL on
+any sent command clears the halt and retries once instead of aborting the run.
+
+**Timing matters.**  The earlier commands arm and configure the sensor; the
+final `02 10 01 00` "all remaining" request is the live streaming read (the
+segments' row counters show `cmd009`/`cmd010` each returning a self-contained
+20-line block, while `cmd011` carries the multi-thousand-line swipe).  So the
+tool prints `SWIPE NOW` and waits `--swipe-wait` seconds (default 2) **just
+before that final read**.  `--capture-delay SEC` (default 0) pauses after the
+first capture command in case the sensor needs setup time, and `--cmd-gap MS`
+optionally paces every replayed command.  Keep the wait long enough to start a
+full swipe; `--swipe-wait 0` sends the read immediately.
+
+**The final read is polled, not repeated.**  The vendor's `scsSend` is
+asynchronous: it queues the command and returns, then a separate reader drains
+EP `0x82`.  After `02 10 01 00` it sends a one-byte `GetFingerState` (`0x17`)
+command roughly every 52 ms for the duration of the swipe.  Those polls keep the
+sensor in capture state.  The open client mirrors this: it sends the final
+command with only a short EP `0x81` wait, then interleaves a sealed `0x17` poll
+(plus a short EP `0x81` reply read) with short-timeout EP `0x82` drains,
+accumulates the whole CBC stream, and decrypts it once with that command's
+key/IV.  `--stream-seconds N` bounds the poll window; with `0` (default) the
+tool polls until the stream has been quiet for 0.6 s (hard cap 4 s).
+`--poll-ms MS` changes the cadence (default 50; the vendor used ~52 ms).
+
+**The faithful replay uses the vendor's full AppData stream.**  The vendor's
+control commands (`cmd002`-`cmd008`), the 57-byte `0x12` scan-config record, the
+`0x1a` unloads and the `0x06 02` patch/DB uploads are part of the capture state
+machine.  A capture made through the vendor stack records the complete ordered
+post-handshake stream as 4-byte little-endian length + plaintext payload pairs
+(`ssl_app.bin`).  Replay it with:
+
+```
+sudo ./build/vfs491_ssl P1 P2 --pubkey CERT.bin --cke-key SERVER.bin \
+     --cv-key CLIENT_KEY.bin --ssl-app OUTDIR/ssl_app.bin \
+     --swipe-wait 2 --stream-seconds 3 --image-out OUTDIR/open.pt
+```
+
+Every record is sealed and sent in order.  The file's own `0x17` polls are
+skipped (`poll_capture()` generates them after the final `02 10 01 00`), the
+capture records are followed by their EP `0x82` segments, and the trailing
+`0x04`/`0x1a`/patch records are replayed after the swipe.  `--ssl-start N` /
+`--ssl-end N` select a record range.  `--ssl-commands-only`
+replays just the `0x02` commands and the `0x12` config record.  `--ssl-skip-list
+LIST` skips individual records or ranges (for example `9` or `6-12,15`).  The
+swipe prompt
+fires just before the `0x12` record, so only ~0.4 s separates `GO` from the live
+capture command.  Use `--poll-debug` to print the first decrypted `0x17` state
+replies while mapping the finger-state encoding, and `--ssl-debug` to print
+every command reply.  `--reply-ms N` sets how long to wait for each reply
+(default 250 ms); `--ssl-frag N` splits a large AppData write into records of at
+most N bytes (the vendor's own SSL stack emits one record per write, up to
+0x4000 bytes, so this is only a probe).
+
+**The patch/DB/SPI records are replayed, not skipped.**  The vendor re-uploads
+both firmware patches and the 405-byte DB table *inside* the SSL session, right
+before the `02 d0` register batch and again before the later capture commands.
+Skipping them because `unlock` already installed the boot-time patches leaves
+the sensor without the handler those commands need, and the batch produces no
+EP `0x82` data.  In particular the 405-byte DB record immediately *before*
+`cmd001` (record 2) is required: a replay starting at `cmd001` gets a 0-byte
+segment.  Pass `--ssl-skip-patch` only as a deliberate diagnostic.
+
+**Concurrent EP `0x81` / EP `0x82` reader threads and `0x1a`-before-`0x06`
+unloads.**  Disassembly of `scsSensorUnloadPatch` (`0x4f0ad0`) and
+`scsSensorDownloadPatch` (`0x4f0ce0`) showed that callers in `validity-sensor`
+block synchronously for every command's EP `0x81` reply
+(`scsSensorWaitForCommandReply`, 15 s timeout) while dedicated background reader
+threads keep bulk-IN URBs posted on both EP `0x81` and EP `0x82` concurrently.
+`replay_ssl_app()` in `tools/vfs491_ssl.c` now runs dedicated `pthread` readers
+for both IN endpoints, waits synchronously for each command's decrypted TLS
+reply status, injects fresh CSPRNG AES-256 keys/IVs into every `0x02` capture
+command's security-params blob, and automatically sends `0x1a` (`UnloadPatch`)
+before any `0x06` (`DownloadPatch`) if a patch is already resident in RAM (fixing
+the `LIBUSB_ERROR_PIPE` halt when `--ssl-start 2` skipped `rec1`).  Pass
+`--pgm-out FILE.pgm` or `--deliver-sock /run/fprint/virtimg_sock` to reconstruct
+and deliver the `200×300` image via `tools/vfs491_reconstruct.c` (using the
+VFS491's 200-column primary array + 64-column 8-row-offset navigation array and
+capacitive ridge inversion).
+
+Command replies are read on TLS record boundaries and decrypted, so the receive
+sequence number and IV stay in sync with the sensor.  A raw bulk read used to
+leave the receive stream misaligned, which made later `0x17` replies
+undecryptable even though the image stream on EP `0x82` still worked.
+
+`--cv-key` is **required**: the sensor verifies the client `CertificateVerify`
+(0x0f) against its own stored key `0x0d`, so without it the flight is rejected
+with alert `0x2f` and no capture happens.  Supply the decrypted DataID `0x0d`
+storage blob (`slot0d_plain.bin`).
+
+Measured segmentation from a 2026-11-09 run (`ep82.ct` = 1,734,288 B):
+
+| Command | Class / count | Segment | Key |
+| --- | --- | --- | --- |
+| `cmd001` | `02 20 01 01` (1 line) | 288 B | its blob |
+| `cmd009` | `02 10 01 15` (0x15 = 21 lines) | 5,712 B | its blob |
+| `cmd010` | `02 10 01 15` | 5,712 B | its blob |
+| `cmd011` | `02 10 01 00` (all remaining) | 1,722,576 B | its blob |
+
+`288 + 5712 + 5712 + 1722576 = 1734288`, and decrypting each range in CBC mode
+with its command's key/IV reproduces HP's `ep82.pt` byte-for-byte.  So the
+byte-3 field of a `02 10 01` request is the number of 272-byte scan lines to
+return (`0` = everything left).  The first response is 16 bytes larger than one
+line (288 rather than 272).
+
+The same split is available offline, without a sensor:
+
+```
+./build/vfs491_ssl --in-file OUTDIR/ep82.ct --replay-dir OUTDIR \
+     --image-out /tmp/open.pt
+cmp OUTDIR/ep82.pt /tmp/open.pt     # must be identical
+```
+
+`--dec-key FILE` overrides the key/IV (48 bytes = key[32]+iv[16], or 64 bytes =
+key[32]+iv[32]) for offline experiments.  `build/vfs491_ssl --capselftest`
+checks the blob search, CBC decrypt and row counter without hardware.  When
+`GET_VERSION` reports a patch flag (patches already in RAM), `unlock` skips the
+patch upload and `0x1f` reads; pass `--repatch` to force a fresh upload.
 
 
 
