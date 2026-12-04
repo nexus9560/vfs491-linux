@@ -54,7 +54,7 @@ fi
 if [[ ! -f $USBLOG ]]; then
   here=$(dirname "$(readlink -f "$0")")
   cc=${CC:-cc}
-  "$cc" -shared -fPIC -O2 -o "$USBLOG" "$here/../reference/nixos-validity-VFS491/research/usblog.c" -ldl
+  "$cc" -shared -fPIC -O2 -Wall -Wextra -o "$USBLOG" "$here/usblog.c" -ldl
   echo "built -> $USBLOG"
 fi
 

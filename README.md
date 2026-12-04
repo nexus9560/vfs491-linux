@@ -1,317 +1,287 @@
-# fingerprint-sensor
+# vfs491-linux (`fingerprint-sensor`)
 
-Open-source support for the **Validity VFS491** fingerprint sensor
-(USB **`138a:003d`**), developed on an HP EliteBook 8770w running Fedora 44 but
-written to be distro-neutral: nothing in the shipped path assumes a particular
-distribution, package manager, username, or desktop. The driver is open source
-and contains no vendor code; HP's RAM patches are loaded at runtime from files
-the user supplies and are never committed here.
+Linux fingerprint authentication for the **Validity VFS491** swipe sensor (USB **`138a:003d`**, found in the HP EliteBook 8770w, 8570w, 8470p, and sibling models).
 
-> **Attribution:** This project was directed by **Nex**. The majority of the implementation, refactoring, debugging, and hardening was performed by an AI agent, with direction and testing done by Nex. See [`Agent.md`](Agent.md) for a breakdown of the approach taken.
+Written to be **distro- and desktop-neutral**: nothing in the setup scripts assumes a specific Linux distribution, package manager, username, display manager, or USB port path. Both backends feed finished `200×300` images into **stock `libfprint`'s built-in `virtual_image` driver** (`/run/fprint/virtimg_sock`), so your distribution's `libfprint` and `fprintd` packages stay completely unmodified and survive system updates cleanly.
 
-Status: **working on hardware.** Two paths are documented here.
+> **Attribution:** This project was directed by **Nex** (`nexus9560`). The majority of the implementation, reverse engineering, refactoring, debugging, and hardening was performed by an AI agent, with direction and hardware testing by Nex. See [`Agent.md`](Agent.md) for details.
 
-* **Working path (in use, zero-`gdb` warm daemon):** `proprietary/vfs491_shim.c`
-  (`libvfs491_shim.so`) drives HP's `validity-sensor` **in-process via
-  `LD_PRELOAD`**, initializing the sensor and SSLv3 session **once at service
-  startup** instead of spawning `gdb` and cold-resetting on every swipe. When a
-  prompt is cancelled (for example when you enter a password first), it sends a
-  clean VCSFW `0x04` `AbortFingerprint` instead of `SIGKILL`, and streams
-  finished `200×300` images to stock libfprint's `virtual_image` socket. See
-  [`proprietary/`](proprietary/README.md).
+---
 
-* **Open capture + 2-band reconstruction (`tools/vfs491_ssl.c` +
-  `tools/vfs491_reconstruct.c`):** complete open-source host implementation:
-  sensor unlock, mutual-auth SSLv3 handshake, concurrent EP `0x81`/`0x82` USB
-  reader threads with synchronous command ACKs and automatic `0x1a`
-  unload-before-`0x06` protection, fresh CSPRNG per-segment AES-256-CBC
-  decryption, DLI scanline unpacking/descrambling, and **2-band (`cols 0..199`
-  primary + `cols 200..263` 8-row-offset navigation array) motion-compensated
-  reconstruction** with capacitive ridge inversion — verified against stock
-  libfprint's NBIS `mindtct` + `bozorth3` matcher (**scores 140/40 and 162/40**
-  across 2× speed changes, opposite lateral skew, and reversed swipe direction;
-  impostor **7/40**). Set `VFS491_OPEN_BIN` + `VFS491_SSL_APP` on
-  `vfs491-bridge` to switch the daemon to 100% open host code.
+## Choose One Backend (You Do Not Need Both)
 
-The vendor patch blobs are **not** part of this repo: they are loaded at
-runtime from `/usr/libexec/vfs491/` (override with `FP_VFS491_DIR`). See
-`docs/protocol.md` and `docs/ssl-notes.md`.
+This repository provides **two independent ways** to drive the sensor. Pick **whichever matches your preference** — both plug into the exact same `fprintd` and PAM setup afterwards, and you can switch between them at any time.
 
-## Get it working (working path)
+| | **Option A: Open-Source C Driver** (`./setup-open.sh`) | **Option B: Proprietary Capture + Open Shim** (`./proprietary/setup.sh`) |
+|---|---|---|
+| **Code running during auth** | **100% open-source** (`vfs491_ssl` + `vfs491_reconstruct` + `bridge.py`). **Zero vendor x86 code runs at capture/auth time.** | One persistent background process running HP's `validity-sensor` controlled in-process via `LD_PRELOAD` (`libvfs491_shim.so`, **no `gdb`**). |
+| **SSLv3 & USB transport** | Open C implementation (`OpenSSL` + `libusb-1.0`, concurrent EP `0x81`/`0x82` reader threads, fresh CSPRNG AES-256 keys per capture). | Vendor `scsSSL*` stack kept warm in memory; refreshed in the background after each swipe; clean VCSFW `0x04` abort on cancel. |
+| **Image reconstruction** | Open C 2-band `(dx, dy)` Normalized Cross-Correlation (`cols 0..199` primary + `cols 200..263` 8-row-offset navigation array) + capacitive ridge inversion. | Vendor `IR*` motion-compensated pipeline, harvested directly from process memory at `IRqualityDetermination`. |
+| **Vendor files on disk** | **Data blobs only** in `/usr/libexec/vfs491/` (`patch1.bin`, `patch2.bin`, flash keys, `ssl_app.bin`), extracted once during setup; vendor binary is deleted afterwards. | Gate-patched `validity-sensor-unlocked` binary + open `libvfs491_shim.so` in `/usr/libexec/vfs491/` (downloaded from HP at setup time, never committed). |
+| **Build requirements** | `gcc`/`clang`, `make`, `libusb-1.0` headers, `OpenSSL` headers (plus `gdb` & `libusb-compat-0.1` once if bootstrapping blobs from scratch). | Minimal: `python3`, `curl`, `cc` (optional; falls back to `gdb` if no compiler), `libusb-compat-0.1`. No `-devel` headers needed. |
+| **Best for** | Auditing every line of host code that touches USB and your fingerprint images. | Fastest turnkey daily-driver setup with battle-tested vendor `IR*` reconstruction (~3.1 s per verify). |
 
-On this machine the sensor already works end to end. Clone the repo anywhere
-and run everything below from its root:
+> **Nothing proprietary is in this repository.** HP's SoftPaq (`sp84530`, SHA-256 pinned) is fetched directly from HP during setup.
+
+---
+
+## Pre-Check: Confirm Your Sensor
+
+Make sure the fingerprint device is enabled in BIOS (`F10` → *Built-In Device Options* → *Fingerprint Device*) and visible on USB:
 
 ```bash
-./proprietary/setup.sh                              # fetch + patch + install (needs root)
+lsusb -d 138a:003d
+# -> Bus ... Device ...: ID 138a:003d Validity Sensors, Inc. VFS491
+```
+
+---
+
+## Option A Setup: Open-Source C Driver (`./setup-open.sh`)
+
+Skip straight to [Option B Setup](#option-b-setup-proprietary-capture--open-in-process-shim) if you prefer the turnkey vendor-binary shim instead.
+
+### How Option A Works
+
+```text
+sudo / lock / login ──▶ PAM (pam_fprintd) ──▶ stock fprintd + libfprint (virtual_image)
+                                                    ▲
+                                                    │  <w, h, 200×300 grayscale>
+                                            vfs491-bridge.service
+                                                    │
+                                      vfs491_ssl + vfs491_reconstruct (100% open C)
+                                       ├─ RAM patch upload + mutual-auth SSLv3 (0x11)
+                                       ├─ concurrent EP 0x81 / EP 0x82 USB threads
+                                       ├─ per-segment CSPRNG AES-256-CBC decrypt
+                                       └─ 2-band (200px pri + 64px nav) motion stitch
+```
+
+> **Why a one-time bootstrap runs on first install:** The VFS491 ROM refuses to open its SSLv3 command tunnel (`status 0x0426`) until two sensor-RAM firmware patches (`patch1.bin`, `patch2.bin`) are uploaded, and mutually authenticates the host against RSA keys stored in the sensor's SPI flash (`cert_key.bin`, `cke_key.bin`, `slot0d_plain.bin`). If those data files and `ssl_app.bin` are not yet in `/usr/libexec/vfs491/`, `./setup-open.sh` downloads HP's SoftPaq into a temporary `/tmp` directory, extracts the per-sensor data blobs once, and **deletes the vendor binary immediately afterwards**.
+
+### 1. Install Prerequisites (Option A)
+
+| Distro | Packages |
+|---|---|
+| **Fedora / RHEL** | `sudo dnf install gcc make pkgconf-pkg-config libusb1-devel openssl-devel python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1 gdb` |
+| **Debian / Ubuntu** | `sudo apt install build-essential pkg-config libusb-1.0-0-dev libssl-dev python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4 gdb` |
+| **Arch Linux** | `sudo pacman -S base-devel pkgconf libusb openssl python-dbus python-gobject fprintd libusb-compat gdb` |
+| **openSUSE** | `sudo zypper install gcc make pkg-config libusb-1_0-devel libopenssl-devel python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4 gdb` |
+
+*(Note: `gdb` and `libusb-compat-0.1` are only used once during initial blob extraction if `/usr/libexec/vfs491/*.bin` do not exist yet; neither is used afterwards.)*
+
+### 2. Build & Install (Option A)
+
+```bash
+./setup-open.sh
 sudo systemctl enable --now vfs491-bridge.service
 sudo systemctl restart fprintd
-
-sudo fprintd-enroll "${SUDO_USER:-$USER}"            # swipe when the sensor is armed (~2 s)
-sudo fprintd-verify "${SUDO_USER:-$USER}"            # -> verify-match
-journalctl -u fprintd | grep score                  # e.g. "score 175/40" (>=40 = match)
-journalctl -u vfs491-bridge -f                      # prints "SWIPE NOW" when armed
 ```
 
-Works on any distro: `setup.sh` does not call a package manager, checks for the
-tools it needs, and unpacks HP's RPM with whichever of `rpm2cpio`+`cpio`,
-`bsdtar`, `7z`, or a built-in Python reader is available. The only hard
-requirement is Python 3 and systemd.
-
-See [`proprietary/README.md`](proprietary/README.md) for the architecture,
-timing, and recovery from a wedged sensor.
-
-## Use it for authentication (sudo, polkit, login, lock screen)
+Optional standalone capture check before enrolling (stop the bridge briefly so USB `138a:003d` is free, keep your finger off the sensor during the ~1 s baseline calibration, then swipe when `GO - swipe now` prints):
 
 ```bash
-./proprietary/enable-auth.sh              # wire fingerprint into PAM
-./proprietary/enable-auth.sh --status     # show what is wired
-./proprietary/enable-auth.sh --undo       # reverse it
+sudo systemctl stop vfs491-bridge.service
+sudo /usr/libexec/vfs491/vfs491-open-capture /tmp/fp.pgm
+sudo systemctl start vfs491-bridge.service
 ```
 
-Cross-distro: on Fedora/RHEL it uses `authselect` (tracked and reversible); on
-Debian, Arch and everywhere else it edits the PAM service files directly,
-keeping a `*.vfs491-bak` backup of each file it touches. It detects your actual
-display manager (gdm, sddm, lightdm, plasmalogin, ...) for cold-boot ordering
-instead of assuming one, and prints the package name of the PAM module if it is
-missing.
+Then proceed to **[Enroll, Verify & Enable PAM Authentication](#enroll-verify--enable-pam-authentication-both-options)**.
 
-Fingerprint is offered for `sudo`, `su`, `login`, the greeter, the lock screen,
-and polkit prompts. `pam_fprintd` is wired *after* the password module, so the
-password is prompted first and a recognized fingerprint is accepted as a
-fallback. Details in [`proprietary/README.md`](proprietary/README.md).
+---
 
-## Why it has to be written from scratch
+## Option B Setup: Proprietary Capture + Open In-Process Shim (`./proprietary/setup.sh`)
 
-The only libfprint integrations that support `138a:003d`
-(`rindeal/libfprint-vfs_proprietary-driver`, `ludwhe/libfprint`,
-`eekpie/libfprint`, `rmackinnon/libfprint_vfs4xx_support`) all wrap HP's
-proprietary `vcsFPService`. `uunicorn/python-validity` does not support it, and
-upstream libfprint's new Validity/Synaptics work (MR 626) covers
-`138a:0090/0097/009d/00ab` and `06cb:*`, not this chip. So this is a
-reverse-engineering project with a clear, documented starting point.
+Skip this section if you already installed Option A above.
 
-## Layout
+### How Option B Works
 
-```
-build/                   local build state: libfprint tarball/source + meson build (not committed)
-build-libfprint.sh       build libfprint 1.94.100 with integrated vfs491 driver
-cleanup-proprietary.sh   removes old proprietary stack (done 2026-10-16)
-driver/vfs491.c          libfprint driver for Validity VFS491 (open-source)
-driver/vfs491_descramble.inc  column descramble table for VFS491
-libfprint-1.94.100-vfs491.patch  full patch to integrate into libfprint 1.94.100
-Makefile                 builds the USB tools below
-tools/vfs491_probe.c     libusb probe: descriptors + GET_VERSION (read-only)
-tools/vfs491_session.c   command set + SSLv3 ClientHello and unlock
-tools/vfs491_ssl.c       full open SSLv3 client: handshake completion
-tools/hp_extract.py      extract Falcon patch blobs from HP's symbolized tool
-tools/standalone/        offline harnesses for testing driver logic
-capture/usbmon_capture.sh  usbmon capture (text API or tshark pcap)
-capture/usbmon_parse.py    stdlib parser + scan-line PGM extractor
-capture/selftest.py        hardware-free self-test for the parser
-capture/hp_init_capture.sh research-only: run HP tool under usblog
-capture/parse_hp_usblog.py decode a usblog trace (VCSFW command + SSL layers)
-docs/protocol.md         wire protocol details
-docs/ssl-notes.md        SSLv3 session layer (handshake, CV, keys)
-docs/hp-artifacts.md     HP/Synaptics reference binaries
-docs/capture.md          capture methodology
-proprietary/             WORKING PATH: HP capture + open bridge (see its README)
-proprietary/vfs491-recover   re-enumerate the sensor / clear a wedge (by USB ID)
-proprietary/60-vfs491.rules  udev: keep the sensor out of USB autosuspend
-proprietary/selftest.py      hardware-free self-test for image delivery
-Agent.md                 attribution + how this project was built
-reference/               prior art, cloned on demand (not committed)
-captures/                capture output (not committed)
+```text
+sudo / lock / login ──▶ PAM (pam_fprintd) ──▶ stock fprintd + libfprint (virtual_image)
+                                                    ▲
+                                                    │  <w, h, 200×300 grayscale>
+                                            vfs491-bridge.service
+                                                    │  Unix socketpair (ARMED / IMAGE / ABORT)
+                                      PersistentWorker: libvfs491_shim.so (LD_PRELOAD, no gdb)
+                                       └─ drives HP validity-sensor 4.5-136 in-process:
+                                          • pre-warmed at service start & refreshed post-swipe
+                                          • SWIPE NOW fires on true 0x17 finger-wait poll
+                                          • clean VCSFW 0x04 abort when password entered first
 ```
 
-## Build
+Details on timing, recovery layers, and fallback modes live in [`proprietary/README.md`](proprietary/README.md).
 
-> **A fresh clone cannot run this yet.** `build/libfprint.tgz` is git-ignored
-> (it is a 1 MB upstream tarball, not our code), so you have to supply it once
-> yourself before `./build-libfprint.sh` will work:
->
-> ```bash
-> mkdir -p build
-> curl -fL -o build/libfprint.tgz \
->   https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/v1.94.100/libfprint-v1.94.100.tar.gz
-> # (or point at any 1.94.100 source tarball you already have)
-> ```
->
-> This only affects the **research path** below. The working capture path in
-> [`proprietary/`](proprietary/README.md) does not need libfprint built, and
-> needs nothing from `build/`.
+### 1. Install Prerequisites (Option B)
 
-Everything else lives under this repository. The first run unpacks the tarball
-into `build/libfprint-v1.94.100/`, applies `libfprint-1.94.100-vfs491.patch`,
-and configures `build/lfp-full-build/`:
+| Distro | Packages |
+|---|---|
+| **Fedora / RHEL** | `sudo dnf install gcc curl python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1` |
+| **Debian / Ubuntu** | `sudo apt install gcc curl python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4` |
+| **Arch Linux** | `sudo pacman -S gcc curl python-dbus python-gobject fprintd libusb-compat` |
+| **openSUSE** | `sudo zypper install gcc curl python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4` |
+
+*(If no C compiler is installed, `setup.sh` automatically falls back to driving the binary via `gdb` + `harvest.py`.)*
+
+### 2. Install & Start (Option B)
 
 ```bash
-./build-libfprint.sh
-# -> build/lfp-full-build/libfprint/libfprint-2.so.2.0.0
+./proprietary/setup.sh
+sudo systemctl enable --now vfs491-bridge.service
+sudo systemctl restart fprintd
 ```
 
-The library keeps the stock SONAME/version (`libfprint-2.so.2.0.0`,
-libfprint 1.94.100), so it can replace Fedora's copy and work with the stock
-`fprintd`:
+Optional standalone one-swipe capture check:
 
 ```bash
-# run as root yourself
-install -m 755 build/lfp-full-build/libfprint/libfprint-2.so.2.0.0 \
-        /usr/lib64/libfprint-2.so.2.0.0
-ldconfig
+sudo systemctl stop vfs491-bridge.service
+sudo /usr/libexec/vfs491/vfs491-capture /tmp/fp.pgm
+sudo systemctl start vfs491-bridge.service
 ```
 
-Set `BUILD_DIR=...` to use a different build directory, or `DRIVERS=...` to
-change the driver set (default: `default,vfs491`).
+Then proceed to **[Enroll, Verify & Enable PAM Authentication](#enroll-verify--enable-pam-authentication-both-options)**.
 
-Original machine baseline (before the driver): stock Fedora `libfprint`
-1.94.100 and `fprintd` 1.94.5, both pristine per `rpm -V`; no
-`/usr/lib64/vfs491`; `fprintd-list` said *No devices available* because no
-open driver claimed the sensor.
+---
 
-## Try what exists today
+## Enroll, Verify & Enable PAM Authentication (Both Options)
+
+Everything from this point on is **identical** whether you chose Option A or Option B.
+
+### 1. Enroll and Verify Your Finger
+
+Open a second terminal to watch the bridge announce the exact moment the sensor is armed (`SWIPE NOW`), so you never swipe while empty-sensor baseline calibration is running:
 
 ```bash
-make run
+# Terminal 1 — watch for "sensor armed -> SWIPE NOW"
+journalctl -u vfs491-bridge -f
 ```
-
-`vfs491_probe` needs no sudo here (systemd-logind grants your user an ACL on the
-device node). It prints the descriptors and sends the one read-only command we
-know, `GET_VERSION`, then decodes the reply. Verified on this machine: ROM
-4.60 build 104, product `Falconusb`, security bytes `01 30`, status `0x0000`.
-
-There is also a second, still read-only tool that reaches further into the
-protocol:
 
 ```bash
-make run-session          # GET_VERSION, GET_START_INFO, and an SSL ClientHello
-make run-session ARGS=info # or: info | hello | gate | all
+# Terminal 2 — enroll (5 stages) and verify
+# Always pass the target username explicitly if running under sudo!
+fprintd-enroll "$USER"
+fprintd-verify "$USER"
+
+# Inspect NBIS Bozorth3 match scores (>= 40 is a match):
+journalctl -u fprintd | grep score
 ```
 
-`GET_START_INFO` (`0x19`) works and returns 68 bytes. The SSL tunnel (`0x11`)
-**does not**: it answers a constant status `0x0426` to any payload, because the
-sensor gates the tunnel until HP's RAM patches are loaded. Details in
-`docs/protocol.md` and `docs/ssl-notes.md`.
+**Swiping tips for reliable matches:**
+- **Wait for `SWIPE NOW`** (~1 s after each prompt), then swipe **slowly and evenly** across the full height of the sensor.
+- **Vary lateral placement slightly across the 5 enrollment swipes** (centered, slightly left, slightly right). The sensor reads a 10 mm strip of a ~16 mm finger; `fprintd` stores all 5 stages and matches if *any* stage scores `>= 40`.
 
-The session tool can also **reproduce HP's unlock with our own code** and then
-open the tunnel. The two patches are HP firmware, so you point it at files you
-supply (see `docs/ssl-notes.md`); the patch bytes never enter this repo:
+### 2. Wire into PAM (`sudo`, Polkit, Lock Screen, Login)
 
 ```bash
-# needs write access to the sensor node (run as root or add a udev rule)
-sudo ./build/vfs491_session unlock \
-        /tmp/vfs491-patches/patch1.bin /tmp/vfs491-patches/patch2.bin
+./proprietary/enable-auth.sh              # enable fingerprint auth (password prompted first)
+./proprietary/enable-auth.sh --status     # inspect PAM module, service, and auth order
+./proprietary/enable-auth.sh --undo       # cleanly reverse PAM changes and restore backups
 ```
 
-It uploads patch #1, does the two `0x1f` reads, uploads patch #2, then sends our
-ClientHello. Expected if the patches take: the reply is a raw TLS ServerHello
-(`16 03 00 ...`) instead of `26 04` (`0x0426`).
+- **Password first, fingerprint accepted as fallback:** `enable-auth.sh` places `pam_fprintd.so` (`sufficient`) *after* `pam_unix.so`. Type your password normally for instant password login, or press `Enter` on an empty password prompt to swipe your finger instead.
+- **Distro-safe:** Uses `authselect` profile templates on Fedora/RHEL (never editing through generated symlinks) and direct `*.vfs491-bak`-backed edits on Debian, Arch, and other distros. Automatically orders your detected display manager (`gdm`, `sddm`, `lightdm`, `plasmalogin`, …) after `vfs491-bridge.service` for cold-boot login.
 
-`tools/vfs491_ssl.c` goes all the way: after the same unlock it answers the
-sensor's `CertificateRequest` and completes the handshake (client `Finished`),
-then decrypts and **verifies the sensor's `Finished`** to prove the keys agree.
-It needs the sensor's RSA-2048 public key, which is per-device and is read from
-the `0x1f` flash region (the same bytes the vendor echoes in its `Certificate`;
-see `docs/ssl-notes.md`). No vendor bytes are compiled in:
+---
+
+## Switching Backends or Uninstalling
+
+- **Switch from Option B → Option A (and delete the vendor binary):**
+  ```bash
+  ./setup-open.sh --purge-vendor
+  sudo systemctl restart vfs491-bridge.service fprintd
+  ```
+- **Switch from Option A → Option B:**
+  ```bash
+  ./proprietary/setup.sh
+  sudo systemctl restart vfs491-bridge.service fprintd
+  ```
+- **Recover a wedged sensor without rebooting** (handled automatically by the bridge's udev rule + self-heal, but available manually):
+  ```bash
+  ./proprietary/enable-auth.sh --reenumerate
+  ```
+- **Full uninstall (both options + PAM undo):**
+  ```bash
+  sudo bash cleanup-proprietary.sh
+  ```
+
+---
+
+## Offline Self-Tests & Standalone Tools
+
+Run the complete hardware-free test suite (no sensor, no `root`, and no vendor binary required):
 
 ```bash
-sudo ./build/vfs491_ssl \
-        /tmp/vfs491-patches/patch1.bin /tmp/vfs491-patches/patch2.bin \
-        --pubkey /tmp/vfs491-patches/sensor_pubkey.bin
+make
+make test
 ```
 
-It tries both modulus byte orders in one run (`--modle` / `--modbe` to pin one)
-and prints whether the handshake completed. `--cv FILE` overrides the
-`CertificateVerify`(`0x0f`) body (default: zeros). `--app` then sends an encrypted
-`GET_VERSION` to exercise the tunnel.
+`make test` exercises:
+1. `capture/selftest.py` — `usbmon` parser and scanline frame extractor (14 checks).
+2. `proprietary/selftest.py` — `virtual_image` persistent stream framing, W^X trampoline relocation, warm session lifecycle, and concurrent `0x04` `ABORT` against an open mock sensor ELF (27 checks).
+3. `build/vfs491_ssl --capselftest` — security-params key/IV parser, 16-bit segment sizing, and AES-CBC decryption.
+4. `build/vfs491_reconstruct --selftest` + `tools/reconstruct_selftest.py` — simulates variable-speed, laterally skewed, and reverse-direction swipes across the VFS491's 2-band (`200 + 64` px, `8.0`-row die gap) silicon geometry and verifies cross-swipe matching through stock `libfprint`'s NBIS `mindtct` + `bozorth3` matcher (**scores 140/40 and 162/40** on same finger across 2× speed/skew changes; **7/40** on impostor).
 
-The `0x0f` is a real RSA signature over the handshake transcript
-(`MD5‖SHA1`), signed by a client key HP keeps in SPI-flash slot 13 -- *not* the
-id-10 key, and not recoverable from the `0x1f` reads (see `docs/ssl-notes.md`).
-Device experiments that settle whether the sensor checks it:
-
-* `--no-cv` omit the signature; `--cv-rsa` send a well-formed arbitrary block.
-* `--own-key` present a fresh client key and sign with it (if the sensor trusts
-  the certificate, this completes with no vendor key).
-* `--cv-rev` byte-reverse the signed body.
-
-Offline crypto self-tests: `./build/vfs491_ssl --selftest`, `--rsatest MOD.bin`,
-and `--cvselftest` (exercises the `--own-key` signing path).
-
-Capture the exchange to confirm the framing (`docs/capture.md`):
+Read-only USB hardware probes (no patches uploaded unless requested):
 
 ```bash
-sudo bash capture/usbmon_capture.sh --label getver --seconds 8   # terminal 1
-make run                                                          # terminal 2
-python3 capture/usbmon_parse.py --devnum "$(cat /sys/bus/usb/devices/2-1.1/devnum)" \
-        captures/getver.txt
+make run                  # vfs491_probe: USB descriptors + GET_VERSION (0x01)
+make run-session          # vfs491_session: GET_VERSION + GET_START_INFO (0x19) + 0x11 gate check
 ```
 
-This was done on 2026-10-16 and confirmed the framing (1-byte OUT `01` on
-`0x01`, 38-byte IN on `0x81` status 0). One caveat: the text API caps captured
-data at 32 bytes per transfer, so payloads need `wireshark-cli` or our own
-client -- see `docs/capture.md`.
+---
 
-Get the prior art locally, then install the optional capture tooling:
+## Technical Summary & Repository Layout
 
-```bash
-mkdir -p reference
-git clone --depth 1 https://github.com/saifulmd0/vfs495-linux        reference/vfs495-linux
-git clone --depth 1 https://github.com/mbtech-nl/nixos-validity-VFS491 reference/nixos-validity-VFS491
-sudo dnf install -y wireshark-cli        # optional: pcap instead of text API
-                                         # (Debian: apt install tshark; Arch: pacman -S wireshark-cli)
+Why this had to be built from scratch: upstream `libfprint` has no driver for `138a:003d` (MR 626 covers newer `138a:009x` / `06cb:*` sensors with a different protocol), `python-validity` does not support Falcon ROM `4.60`, and earlier community forks wrapped HP's legacy SLED 11 `vcsFPService` daemon.
+
+Key reverse-engineering findings documented in [`docs/`](docs/):
+- **RAM patch gate & mutual-auth SSLv3 ([`docs/ssl-notes.md`](docs/ssl-notes.md)):** Command `0x11` returns `0x0426` until two RAM patches (`0x06`) are uploaded. The VFS491 requires a mutually authenticated SSLv3 client flight (`Certificate` carrying flash DataID `0x0c` + `ClientKeyExchange` encrypted to DataID `0x0a` + raw PKCS#1 `CertificateVerify` signed with GSKGlobal-decrypted DataID `0x0d`), solving the `0x2f` alert that blocked earlier VFS495 work.
+- **2-band silicon geometry ([`tools/vfs491_reconstruct.h`](tools/vfs491_reconstruct.h)):** Each 272-byte DLI frame carries **200 primary pixels (`cols 0..199`)** at 508 DPI plus **64 navigation pixels (`cols 200..263`)** centered on primary columns `68..131` and offset vertically by **8.0 rows** on the `VFS4xx_12A` die (`flex_id = 0x13`). Cross-correlating the two bands measures true physical `(dx, dy)` displacement regardless of finger speed, and inverting capacitive ridge polarity (`ridges dark`) produces standard NBIS prints.
+
+```text
+setup-open.sh                  Option A installer: 100% open runtime driver + 2-band reconstructor
+proprietary/
+  setup.sh                     Option B installer: gate-patched vendor tool + zero-gdb C shim
+  vfs491_shim.c                LD_PRELOAD C controller (warm session, 0x17 armed hook, 0x04 abort)
+  bridge.py                    D-Bus finger-needed listener -> virtual_image socket (supports Option A & B)
+  enable-auth.sh               cross-distro PAM configurator (password first, fingerprint fallback)
+  vfs491-recover               USB re-enumeration & autosuspend recovery by VID:PID (138a:003d)
+  60-vfs491.rules              udev rule keeping 138a:003d out of USB autosuspend
+  selftest.py                  hardware-free test suite for socket delivery & C shim
+tools/
+  vfs491_ssl.c                 open SSLv3 client + concurrent EP81/EP82 capture & AES-CBC decrypt
+  vfs491_reconstruct.{c,h}     open DLI scanline decoder + 2-band (dx, dy) motion reconstructor
+  vfs491_reconstruct_cli.c     standalone reconstructor CLI & synthetic swipe simulator
+  reconstruct_selftest.py      end-to-end offline NBIS Bozorth3 verification test
+  vfs491_probe.c               read-only GET_VERSION USB probe
+  vfs491_session.c             pre-SSL command & 0x11 gate probe
+  rpm_unpack.py                pure-Python stdlib RPM unpacker (containerless LZMA1)
+  hp_extract.py                static Falcon patch-table extractor
+capture/
+  usblog.c / hp_init_capture.sh / extract_hp_artifacts.py   one-time init trace & key extractor
+  usbmon_capture.sh / usbmon_parse.py / selftest.py         usbmon capture & parser tools
+docs/
+  protocol.md                  VCSFW command framing, endpoints, and safety notes
+  ssl-notes.md                 SSLv3 handshake, storage-slot map, and capture state machine
+  hp-artifacts.md              reference package inventory & hashes
+  capture.md                   USB capture guide
+driver/vfs491.c, build-libfprint.sh, libfprint-1.94.100-vfs491.patch
+                               legacy experimental in-tree libfprint driver patch (superseded by
+                               the distro-safe FP_VIRTUAL_IMAGE bridge architecture above)
+cleanup-proprietary.sh         complete uninstaller for services, udev rules, and PAM wiring
 ```
 
-## Next steps
+---
 
-1. ~~Confirm GET_VERSION framing from a capture of our own probe~~ -- done
-   2026-10-16, `captures/getver.txt`; log filled in `docs/protocol.md`.
-2. **SSL session -- captured end to end.** The command layer is byte-compatible
-   with the VFS495's, and using HP's binaries as a **research-only measurement
-   instrument** (agreed 2026-10-16) we captured the whole vendor session:
-   the unlock sequence (two `0x06` patches + two `0x1f` reads), the ServerHello
-   flight (which includes a **CertificateRequest**), and the client flight
-   (`Certificate + ClientKeyExchange + CertificateVerify + CCS + Finished`).
-   The sensor completes the handshake with **no `0x2f` alert** and a fingerprint
-   is captured, so `0x2f` is not a sensor gate. The open VFS495 client's flight
-   omitted the `Certificate`/`0x0f` messages -- the leading fix. The sensor's
-   RSA-2048 public key is readable from the `0x1f` region (offset `0x5b6`).
-   Details in `docs/ssl-notes.md` and `docs/hp-artifacts.md`.
+## Safety Rules
 
-   Next: build our own client that replays the init, reads the pubkey, and sends
-   the full flight; test whether a dummy `0x0f` is accepted.
-3. ~~Only after the session works: image decryption + reconstruction, then a
-   libfprint driver (`vfs491.c`) built on the in-tree driver API.~~ -- done:
-   see `driver/vfs491.c` and `build-libfprint.sh`.
-4. ~~A full enroll/verify run under `fprintd`.~~ -- **WORKING** (2026-10-21) via
-   the vendor-capture path: `fprintd-enroll` completes and `fprintd-verify`
-   returns `verify-match` (175/40, 55/40). An audit of the open capture path
-   showed the EP `0x82` swipe stream is AES-encrypted and the image needs HP's
-   `IR*` reconstruction, so capture is delegated to the vendor tool while the
-   bridge and matching stay open — see [`proprietary/`](proprietary/README.md).
-   Remaining research: replace that delegation with an open decrypt +
-   reconstruct, and drop the native `driver/vfs491.c` capture path.
+- **Never send permanent flash/OTP/ownership commands:** `provision`, `write_otp`, `spiflashwrite`, `setowner`, `resetowner`, `makeprod`, `serialize`, `set_prod_opts`. Everything used here writes only to volatile sensor RAM (cleared on power-off).
+- **Never commit vendor blobs, captures, or fingerprint images:** RAM patches, flash keys, `ssl_app.bin`, USB logs, and `.pgm`/`.raw` scans stay local and gitignored.
 
-## Rules for this effort
-
-* Read-only unless the write is known to be safe. Patch uploads land in sensor
-  RAM and vanish on power-off; **OTP / flash / ownership commands are
-  forbidden** (`docs/protocol.md` lists them).
-* No vendor code in the shipped path. Using HP's tool once, offline, purely to
-  obtain reference traces is a research decision, not part of the solution.
-* Never commit captures -- they contain fingerprint images and session keys.
+---
 
 ## License
 
-Two licenses, both permissive of derivative works — see [`LICENSE`](LICENSE):
+Dual-licensed for compatibility — see [`LICENSE`](LICENSE):
 
-* **MIT** — the tooling, bridge, capture/harvest scripts, build scripts and
-  documentation (everything except the driver). Some of these files are
-  *adapted from* the MIT prior art `vfs495-linux` and `nixos-validity-VFS491`,
-  whose terms are preserved.
-* **LGPL-2.1-or-later** — `driver/vfs491.c`, its `.inc`, and the libfprint
-  patch. A libfprint driver has to be LGPL so it can link with libfprint; each
-  file says so in its header.
+- **MIT** — all tools, open reconstructor and SSL client, C shim, bridge, setup/PAM scripts, and documentation (everything outside `driver/` and the `libfprint` patch). Portions are adapted from [`saifulmd0/vfs495-linux`](https://github.com/saifulmd0/vfs495-linux) and [`mbtech-nl/nixos-validity-VFS491`](https://github.com/mbtech-nl/nixos-validity-VFS491) under MIT.
+- **LGPL-2.1-or-later** — `driver/vfs491.c`, `driver/vfs491_descramble.inc`, and `libfprint-1.94.100-vfs491.patch`.
 
-HP's Validity software is proprietary, is not included, and is not covered by
-either license — you fetch it from HP yourself at setup time.
+HP's Validity software (`sp84530`) is proprietary, is **not** distributed in this repository, and is covered by neither license.
