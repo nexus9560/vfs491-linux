@@ -88,11 +88,20 @@ committed**.
 
 ## Using it for authentication
 
-`./enable-auth.sh` installs `fprintd-pam` (provides `pam_fprintd.so`, which
-`fprintd` alone does not ship) and wires `pam_fprintd` into PAM. It is placed
-*after* `pam_unix`, so the password is prompted first and a recognized
-fingerprint is still accepted as a fallback. The module stays `sufficient`:
-either method can authenticate, and neither replaces the other.
+`./enable-auth.sh` builds `pam_vfs491.so` (from `pam_vfs491.c`) and wires it
+alongside `pam_fprintd.so` so prompts accept **either** your password **or**
+your fingerprint at the same time:
+
+* **`sudo`, `su`, `login`:** shows the password prompt and arms the sensor
+  concurrently — type your password + Enter, or swipe immediately without
+  pressing Enter first.
+* **Polkit GUI admin prompts (`polkit-1`):** opens the password dialog and arms
+  the sensor concurrently — type your password + OK, or swipe to auto-approve
+  and close the dialog.
+* **Lock screens (`kde` + `kde-fingerprint`, `gdm`):** uses the desktop's native
+  parallel password + fingerprint stacks.
+* **Display managers (`plasmalogin`, `sddm`):** type your password + Enter, or
+  press Enter on a blank password field to swipe.
 
 How it wires depends on the distro, and it reports what it did:
 

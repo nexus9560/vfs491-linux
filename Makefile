@@ -64,6 +64,7 @@ clean:
 test: $(BUILD)/vfs491_ssl $(BUILD)/vfs491_reconstruct $(BUILD)/libvfs491_shim.so
 	python3 capture/selftest.py
 	python3 proprietary/selftest.py
+	python3 proprietary/pam_selftest.py
 	./$(BUILD)/vfs491_ssl --capselftest
 	./$(BUILD)/vfs491_reconstruct --selftest
 	python3 tools/reconstruct_selftest.py

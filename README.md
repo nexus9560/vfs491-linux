@@ -61,10 +61,10 @@ sudo / lock / login ──▶ PAM (pam_fprintd) ──▶ stock fprintd + libfpr
 
 | Distro | Packages |
 |---|---|
-| **Fedora / RHEL** | `sudo dnf install gcc make pkgconf-pkg-config libusb1-devel openssl-devel python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1 gdb` |
-| **Debian / Ubuntu** | `sudo apt install build-essential pkg-config libusb-1.0-0-dev libssl-dev python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4 gdb` |
-| **Arch Linux** | `sudo pacman -S base-devel pkgconf libusb openssl python-dbus python-gobject fprintd libusb-compat gdb` |
-| **openSUSE** | `sudo zypper install gcc make pkg-config libusb-1_0-devel libopenssl-devel python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4 gdb` |
+| **Fedora / RHEL** | `sudo dnf install gcc make pkgconf-pkg-config libusb1-devel openssl-devel pam-devel dbus-devel python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1 gdb` |
+| **Debian / Ubuntu** | `sudo apt install build-essential pkg-config libusb-1.0-0-dev libssl-dev libpam0g-dev libdbus-1-dev python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4 gdb` |
+| **Arch Linux** | `sudo pacman -S base-devel pkgconf libusb openssl pam dbus python-dbus python-gobject fprintd libusb-compat gdb` |
+| **openSUSE** | `sudo zypper install gcc make pkg-config libusb-1_0-devel libopenssl-devel pam-devel dbus-1-devel python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4 gdb` |
 
 *(Note: `gdb` and `libusb-compat-0.1` are only used once during initial blob extraction if `/usr/libexec/vfs491/*.bin` do not exist yet; neither is used afterwards.)*
 
@@ -113,10 +113,10 @@ Details on timing, recovery layers, and fallback modes live in [`proprietary/REA
 
 | Distro | Packages |
 |---|---|
-| **Fedora / RHEL** | `sudo dnf install gcc curl python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1` |
-| **Debian / Ubuntu** | `sudo apt install gcc curl python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4` |
-| **Arch Linux** | `sudo pacman -S gcc curl python-dbus python-gobject fprintd libusb-compat` |
-| **openSUSE** | `sudo zypper install gcc curl python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4` |
+| **Fedora / RHEL** | `sudo dnf install gcc pkgconf-pkg-config pam-devel dbus-devel curl python3-dbus python3-gobject fprintd fprintd-pam libusb-compat-0.1` |
+| **Debian / Ubuntu** | `sudo apt install gcc pkg-config libpam0g-dev libdbus-1-dev curl python3-dbus python3-gi fprintd libpam-fprintd libusb-0.1-4` |
+| **Arch Linux** | `sudo pacman -S gcc pkgconf pam dbus curl python-dbus python-gobject fprintd libusb-compat` |
+| **openSUSE** | `sudo zypper install gcc pkg-config pam-devel dbus-1-devel curl python3-dbus-python python3-gobject fprintd fprintd-pam libusb-0_1-4` |
 
 *(If no C compiler is installed, `setup.sh` automatically falls back to driving the binary via `gdb` + `harvest.py`.)*
 
@@ -170,12 +170,16 @@ journalctl -u fprintd | grep score
 ### 2. Wire into PAM (`sudo`, Polkit, Lock Screen, Login)
 
 ```bash
-./proprietary/enable-auth.sh              # enable fingerprint auth (password prompted first)
-./proprietary/enable-auth.sh --status     # inspect PAM module, service, and auth order
+./proprietary/enable-auth.sh              # enable simultaneous password-OR-fingerprint auth
+./proprietary/enable-auth.sh --status     # inspect PAM modules, service, and auth mode
 ./proprietary/enable-auth.sh --undo       # cleanly reverse PAM changes and restore backups
 ```
 
-- **Password first, fingerprint accepted as fallback:** `enable-auth.sh` places `pam_fprintd.so` (`sufficient`) *after* `pam_unix.so`. Type your password normally for instant password login, or press `Enter` on an empty password prompt to swipe your finger instead.
+- **Simultaneous password OR fingerprint (`proprietary/pam_vfs491.c` → `pam_vfs491.so`):** Standard Linux PAM evaluates modules one at a time (either blocking the password box for 30 s while waiting for a swipe, or blocking on keyboard input while the sensor sits off). `enable-auth.sh` compiles and installs `pam_vfs491.so`, which arms `fprintd` **at the exact same moment** the password prompt opens:
+  - **Terminal prompts (`sudo`, `su`, `login`):** Type your password and press `Enter`, **or** swipe your finger immediately without pressing `Enter` first.
+  - **GUI admin dialogs (`polkit-1` — KDE, GNOME, XFCE, `pkexec`, `run0`):** Type your password and click OK, **or** swipe your finger while the dialog is open to dismiss it and authenticate automatically.
+  - **Lock screens (`kde` + `kde-fingerprint`, `gdm`):** Uses the desktop's native parallel password + fingerprint stacks simultaneously.
+  - **Login greeters (`plasmalogin`, `sddm`):** Type your password + `Enter` for instant password login, or press `Enter` on an empty password box to swipe.
 - **Distro-safe:** Uses `authselect` profile templates on Fedora/RHEL (never editing through generated symlinks) and direct `*.vfs491-bak`-backed edits on Debian, Arch, and other distros. Automatically orders your detected display manager (`gdm`, `sddm`, `lightdm`, `plasmalogin`, …) after `vfs491-bridge.service` for cold-boot login.
 
 ---
@@ -241,7 +245,9 @@ proprietary/
   setup.sh                     Option B installer: gate-patched vendor tool + zero-gdb C shim
   vfs491_shim.c                LD_PRELOAD C controller (warm session, 0x17 armed hook, 0x04 abort)
   bridge.py                    D-Bus finger-needed listener -> virtual_image socket (supports Option A & B)
-  enable-auth.sh               cross-distro PAM configurator (password first, fingerprint fallback)
+  pam_vfs491.c                 PAM module accepting password OR fingerprint simultaneously
+  pam_selftest.py              hardware-free PTY + Polkit + D-Bus test suite for pam_vfs491.so
+  enable-auth.sh               cross-distro PAM configurator (password OR fingerprint)
   vfs491-recover               USB re-enumeration & autosuspend recovery by VID:PID (138a:003d)
   60-vfs491.rules              udev rule keeping 138a:003d out of USB autosuspend
   selftest.py                  hardware-free test suite for socket delivery & C shim
